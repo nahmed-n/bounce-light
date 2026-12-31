@@ -165,17 +165,17 @@ function BounceTracing.borrow(probe: Probe, grid: Grid): { number }
 		end
 		for k, other: number in near do
 			local share: number = weights[k] / total / RAYS_PER_PROBE
-			local slot: number? = slotOf[other]
-			if not slot then
+			local slot: number = slotOf[other] or 0
+			if slot == 0 then
 				slot = #shares + 1
-				slotOf[other] = slot :: number
+				slotOf[other] = slot
 				table.insert(shares, other)
 				for _ = 1, 3 do
 					table.insert(shares, 0)
 				end
 			end
 			for channel = 1, 3 do
-				shares[(slot :: number) + channel] += buffer.readf32(samples, at + 20 + channel * 4) * share
+				shares[slot + channel] += buffer.readf32(samples, at + 20 + channel * 4) * share
 			end
 		end
 	end
