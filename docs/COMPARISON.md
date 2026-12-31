@@ -15,12 +15,12 @@ Every scene here is made of plain blocks, with the lighting settings of a new Ro
 | Shade brightens when sunny ground is nearby | No, it gets the same ambient light | Yes |
 | Bounced light follows the time of day | No | Yes, automatically |
 | Setting it up | Built in | One line of code, plus a bake if you use meshes |
-| Graphics cost | None extra | About 0.7 ms a frame for 89 lights |
+| Graphics cost | None extra | 1 to 2 ms a frame for 90 lights |
 | Server cost | None | Some memory, and short bursts of work when the sky changes |
 
 ## See it moving
 
-Each scene was recorded twice in a Roblox Studio playtest, with the same camera path and timing. The only change is whether BounceLight's lights are on.
+Each scene was recorded once for each side in a Roblox Studio playtest, with the same camera path and timing. The only change is BounceLight.
 
 **Neon at night.** The signs glow on both sides, but only BounceLight's side lights the floor, walls and blocks around them.
 
@@ -34,9 +34,17 @@ Each scene was recorded twice in a Roblox Studio playtest, with the same camera 
 
 ![Street of plain blocks over a full day, without and with BounceLight](demo-day.gif)
 
-We also filmed this town from above, and the difference was hard to see. Here, BounceLight mattered most at street level after dark, and least in wide or midday views.
+**A room with neon signs at night.** This one also shows the `FullBounces` option. It spreads the signs' colours further and removes the grey wash.
 
-The jumps in light near 6:00 and 18:00 are on both sides: that is Roblox switching between sun and moon. `Interval` was 0.1 for this recording so the bounced light could keep up with such a fast day; the other settings were the defaults. The first two used `Spacing` 14.
+![Room with two neon signs, with Roblox alone, BounceLight and FullBounces](demo-room-neon.gif)
+
+**A sunny window, from 6:36 to 9:36.** The gentlest of all. Roblox's own light is doing most of the work, and `FullBounces` is hard to tell from the default.
+
+![Room with a window as the sun moves, with Roblox alone, BounceLight and FullBounces](demo-room-day.gif)
+
+We also filmed the town from above, and the difference was hard to see. Here, BounceLight mattered most at street level after dark, and least in wide or midday views.
+
+The jumps in light near 6:00 and 18:00 are on both sides: that is Roblox switching between sun and moon. `Interval` was 0.1 for the full day and the sunny window, so the bounced light could keep up; the other settings were the defaults. The first two used `Spacing` 14.
 
 ## Test 1: neon at night
 
@@ -89,20 +97,17 @@ Percentages are of the sunlit floor's brightness. The calculation leaves out lig
 
 ## What it costs
 
-![Bar chart of graphics time per frame](chart-cost.svg)
+![Graphics time in one 60 FPS frame for Roblox alone, BounceLight and FullBounces](chart-performance.svg)
 
-| 901 blocks at night | Roblox alone | With 50 lights | With 89 lights |
-|---|---|---|---|
-| Street view, GPU per frame | 1.42 ms | 1.84 ms | 2.10 ms |
-| Overhead view, GPU per frame | 1.33 ms | 2.47 ms | 2.09 ms |
-| Draw calls, street / overhead | 9 / 11 | 9 / 11 | 9 / 11 |
-| Frame rate | 60 FPS | 60 FPS | 60 FPS |
+| 901 blocks at night, 90 lights | Street view | Overhead view |
+|---|---|---|
+| Added when the graphics chip is busy | 0.97 ms | 0.96 ms |
+| Added when it is nearly idle and slowed down | 2.03 ms | 1.90 ms |
+| The same with `FullBounces`, busy | 0.98 ms | 0.94 ms |
+| The same with `FullBounces`, nearly idle | 2.00 ms | 1.89 ms |
+| Frame rate, all settings | 60 FPS | 60 FPS |
 
-That is about 4% of the 16.7 ms available at 60 FPS. This scene is very simple, so Roblox's own share is tiny and BounceLight's 0.7 ms is about half as much again. In a busier game the lights would be a smaller part of the total.
-
-![How a 16.7 ms frame is spent](chart-frame.svg)
-
-GPU timings jump around, which is why one 50-light reading is higher than the 89-light one. More detail is in [PERFORMANCE.md](PERFORMANCE.md).
+That is 6 to 12% of the 16.7 ms available at 60 FPS. An earlier version of this page said 0.7 ms. That test didn't watch the chip's speed, so use these figures instead. More detail is in [PERFORMANCE.md](PERFORMANCE.md).
 
 ## Next to other engines
 
@@ -110,8 +115,8 @@ These show what bounced light usually costs. **They are not a like-for-like benc
 
 | | BounceLight | NVIDIA RTXGI | Unreal Engine Lumen |
 |---|---|---|---|
-| Published graphics cost | 0.7 ms (our measurement) | About 1 ms in a demo; 1 to 2 ms a frame advised | 4 ms budget for 60 FPS, 8 ms for 30 FPS |
-| Measured on | RTX 2000 Ada laptop, 2090 x 944 | RTX 2080 Ti, 1080p | Consoles, 1080p |
+| Published graphics cost | 1 to 2 ms (our measurement) | About 1 ms in a demo; 1 to 2 ms a frame advised | 4 ms budget for 60 FPS, 8 ms for 30 FPS |
+| Measured on | RTX 2000 Ada laptop, 1094 x 1124 | RTX 2080 Ti, 1080p | Consoles, 1080p |
 | Where rays are traced | Game server | Player's graphics card | Player's graphics card |
 | Detail | One light per 24 studs or so | Grid of probes, applied to every pixel | Every pixel, with fine detail |
 | Moving objects | No | Yes | Yes |

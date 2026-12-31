@@ -4,9 +4,9 @@
 
 It ray traces your map on the server and shows the result with ordinary `PointLight`s, so players' devices do no ray tracing.
 
-![Moving view of a neon-lit yard at night, Roblox lighting alone on the left and with BounceLight on the right](docs/demo-neon.gif)
+![A room with two neon signs at night: Roblox lighting alone, with BounceLight, and with its FullBounces option](docs/demo-room-neon.gif)
 
-Both sides are the same plain blocks, camera path and lighting settings, recorded in Roblox Studio. No lights were placed by hand. There are [two more recordings](docs/COMPARISON.md#see-it-moving), in shade and over a full day.
+All three are the same plain blocks, camera path and lighting settings, recorded in Roblox Studio. No lights were placed by hand. `FullBounces` is an option for truer light indoors. There are [more recordings](docs/COMPARISON.md#see-it-moving), outdoors, in shade and in daylight, where the difference is gentler.
 
 ## Why use it?
 
@@ -22,19 +22,43 @@ Both sides are the same plain blocks, camera path and lighting settings, recorde
 
 **4. You don't place the lights.** BounceLight works out where they go, what colour they are and how bright, then follows your day and night cycle.
 
-**5. It leaves almost the whole frame free.** The ray tracing happens on your server, so players' devices only draw ordinary lights. In our test, 89 bounce lights used about 4% of a 60 FPS frame.
+**5. Players' devices do no ray tracing.** It happens on your server, so their devices only draw ordinary lights. In our test that left at least three quarters of a 60 FPS frame free.
 
-![How a 16.7 ms frame is spent: Roblox 1.4 ms, BounceLight 0.7 ms, 14.6 ms free](docs/chart-frame.svg)
+## Performance test
+
+901 blocks at night with 90 bounce lights, in Roblox Studio on a laptop with an NVIDIA RTX 2000 Ada.
+
+![Graphics time in one 60 FPS frame: Roblox alone uses 2.0 ms, with BounceLight 4.1 ms, with FullBounces 4.0 ms, out of 16.7 ms](docs/chart-performance.svg)
+
+| Players' devices | Roblox alone | With BounceLight | With `FullBounces` |
+|---|---|---|---|
+| Frame rate | 60 FPS | 60 FPS | 60 FPS |
+| Added graphics time, chip busy | - | **1.0 ms** | 1.0 ms |
+| Added graphics time, chip nearly idle | - | **2.0 ms** | 2.0 ms |
+| Added CPU time | - | Too small to measure | Too small to measure |
+
+There are two graphics figures because a chip with little to do slows down to save power, and then everything takes longer. The chart shows that slower case.
+
+| The server | 901 blocks | 3,604 blocks | 8,109 blocks |
+|---|---|---|---|
+| Triangles | 10,812 | 43,248 | 97,308 |
+| Setup, once | 0.5 s | 1.0 s | 1.5 s |
+| Setup with `FullBounces` | 0.6 s | 1.0 s | 1.7 s |
+| One update, when the sun moves | 0.10 s | 0.12 s | 0.15 s |
+
+Updates are spread over several frames, and the server's slowest frame during them was 20 ms. **These are from one laptop, not a phone or a live server.** You can [run the same test](bench/README.md#the-performance-test) on yours.
 
 For a sense of scale, here is what makers of well-known lighting systems publish:
 
 | System | Published graphics cost | Share of a 60 FPS frame |
 |---|---|---|
-| **BounceLight** in Roblox | 0.7 ms, measured by us | 4% |
+| **BounceLight** in Roblox | 1 to 2 ms, measured by us | 6 to 12% |
 | [NVIDIA RTXGI](https://developer.nvidia.com/blog/rtx-global-illumination-part-i) | About 1 ms, in one 1080p demo on an RTX 2080 Ti | 6% |
 | [Unreal Engine Lumen](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-performance-guide-for-unreal-engine) | 4 ms budget on consoles at 1080p, for 60 FPS | 24% |
 
 **This isn't a speed contest.** The hardware and scenes differ, and those systems do far more: they light every pixel in detail and react to moving objects, and Lumen's budget includes reflections. BounceLight is a lighter approximation, made for what Roblox allows.
+
+## What it adds
 
 | | Roblox alone | With BounceLight |
 |---|---|---|
@@ -43,7 +67,7 @@ For a sense of scale, here is what makers of well-known lighting systems publish
 | Neon lights its surroundings | No | Yes |
 | Shade lit by nearby sunny ground | No | Yes |
 | Follows the time of day | Sun and sky only | Bounced light too |
-| Extra graphics time | None | About 0.7 ms for 89 lights |
+| Extra graphics time | None | 1 to 2 ms for 90 lights |
 | Extra server work and memory | None | Some |
 
 All the tables, graphs and methods are in the [full comparison](docs/COMPARISON.md).

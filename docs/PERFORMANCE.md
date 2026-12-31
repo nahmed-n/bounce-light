@@ -1,21 +1,22 @@
 # Performance
 
-Measured on 30 December 2026 in Roblox Studio 0.751, on one Windows laptop with an NVIDIA RTX 2000 Ada graphics chip, at the highest graphics quality (2090 x 944 viewport). Studio isn't a live server, and this PC isn't a phone. Measure your own game before relying on these.
+Measured in Roblox Studio 0.751, on one Windows laptop with an NVIDIA RTX 2000 Ada graphics chip, at the highest graphics quality. Studio isn't a live server, and this PC isn't a phone. Measure your own game before relying on these: the [performance test](../bench/README.md#the-performance-test) is in the repo.
 
 ## Players' devices
 
-901 plain blocks at night. Each value is the middle of 200 frames or more, in shuffled order, from Roblox's `Stats` service.
+901 plain blocks at night with 90 lights, on 31 December 2026, in a 1094 x 1124 viewport. The test switched between the settings about once a second for 18 rounds, and compared each with Roblox alone in the same round. The +- is the likely error.
 
-| | No bounce lights | 50 | 89 |
-|---|---|---|---|
-| Street view, GPU | 1.42 ms | 1.84 ms | 2.10 ms |
-| Overhead view, GPU | 1.33 ms | 2.47 ms | 2.09 ms |
-| Street view, CPU rendering | 4.00 ms | 3.98 ms | 4.00 ms |
-| Overhead view, CPU rendering | 3.85 ms | 3.95 ms | 3.93 ms |
+| Added by the lights | Street view | Overhead view |
+|---|---|---|
+| GPU, chip busy | 0.97 +- 0.01 ms | 0.96 +- 0.03 ms |
+| GPU, chip nearly idle | 2.03 +- 0.06 ms | 1.90 +- 0.05 ms |
+| GPU with `FullBounces`, chip busy | 0.98 +- 0.01 ms | 0.94 +- 0.03 ms |
+| GPU with `FullBounces`, chip nearly idle | 2.00 +- 0.05 ms | 1.89 +- 0.04 ms |
+| CPU rendering, most in any setting | 0.10 +- 0.06 ms | 0.07 +- 0.10 ms |
 
-- **89 lights add about 0.7 ms of GPU time a frame.** A 60 FPS frame has 16.7 ms.
-- They add no draw calls and no measurable CPU time.
-- The original scene was not saved. [`bench/`](../bench/README.md) has a repeatable replacement of the same size, and a comparison of shorter light ranges. Don't compare its numbers with these.
+- **Why two figures?** This scene is so light that the chip dropped to about 500 MHz to save power. With a constant extra load it ran at about 1,600 MHz, and the same lights took half the time.
+- Roblox alone took 2.0 ms at street level when nearly idle, so BounceLight brought it to 4.1 ms. A 60 FPS frame has 16.7 ms.
+- An earlier test gave 0.7 ms for 89 lights. It didn't record the chip's speed, so it can't be compared with these.
 - A phone's graphics chip is much slower. If phones struggle, lower `MaxLights` or light a smaller area.
 
 ## The server
@@ -29,6 +30,15 @@ Measured on 30 December 2026 in Roblox Studio 0.751, on one Windows laptop with 
 
 The two mesh maps were measured before the lights were given a longer reach, with fewer lights than today's defaults would place.
 
+With and without `FullBounces`, each measured twice in mirrored order on 31 December 2026:
+
+| Blocks | Triangles | Lights | Setup | Setup, `FullBounces` | One update | One update, `FullBounces` |
+|---|---|---|---|---|---|---|
+| 901 | 10,812 | 81 | 0.47 s | 0.56 s | 101 ms | 109 ms |
+| 3,604 | 43,248 | 94 | 0.95 s | 1.02 s | 125 ms | 126 ms |
+| 8,109 | 97,308 | 94 | 1.48 s | 1.68 s | 151 ms | 150 ms |
+
+- The slowest frame was 20 ms during updates, and 54 ms during setup.
 - An update is spread over several frames, and only happens when the sky changes. The server stayed at 60 FPS during updates.
 - Each thread keeps its own copy of the map: about 0.6 MB for 10,000 triangles and 13 MB for 220,000. The main script keeps one more.
 
