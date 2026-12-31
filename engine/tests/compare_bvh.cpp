@@ -96,10 +96,11 @@ int main(int argc, char** argv) {
     std::vector<Triangle> triangles(TRIANGLES);
     auto start = now();
     std::vector<Job> jobs(128);
+    std::vector<Pause> pause(1);
     prepare(corners, {centres.data()}, {order.data()}, 0, TRIANGLES);
-    Progress progress = begin({jobs.data()}, TRIANGLES);
+    Progress progress = begin({jobs.data()}, {pause.data()}, TRIANGLES);
     while (progress.waiting > 0)
-        progress = buildSome(corners, {centres.data()}, {order.data()}, {nodes.data()}, {jobs.data()}, progress.waiting,
+        progress = buildSome(corners, {centres.data()}, {order.data()}, {nodes.data()}, {jobs.data()}, {pause.data()}, progress.waiting,
                              progress.nodeCount, 5000);
     const int nodeCount = progress.nodeCount;
     pack(corners, {order.data()}, {triangles.data()}, 0, TRIANGLES);

@@ -36,6 +36,16 @@ struct Job { // part of the tree still to build
     int count;
 };
 
+struct Pause { // how far the next job has got, if it was too big for one step
+    int scanned; // triangles measured so far; 0 for a job not yet started
+    int left;    // the triangles still to be put on a side of the split
+    int right;
+    vec3 low;
+    vec3 high;
+    vec3 centreLow;
+    vec3 centreHigh;
+};
+
 struct Progress {
     int waiting;   // jobs still to do
     int nodeCount; // nodes made so far
@@ -67,26 +77,38 @@ KERNEL void prepare(View<vec3> corners, View<vec3> centres, View<int> order, int
     }
 }
 
-KERNEL Progress begin(View<Job> jobs, int triangleCount) {
+KERNEL Progress begin(View<Job> jobs, View<Pause> pause, int triangleCount) {
+    pause[0].scanned = 0;
     jobs[0] = Job{0, 0, triangleCount};
     return Progress{1, 1};
 }
 
-// Works until about this many triangles have been handled. nodes needs room for
-// two per triangle, and jobs for 128.
+// Visits at most this many triangles, stopping partway through a job if it has
+// to. Each job visits its triangles twice: to measure them, then to split them.
+// nodes needs room for two per triangle, jobs for 128, and pause for one.
 KERNEL Progress buildSome(View<vec3> corners, View<vec3> centres, View<int> order, View<Node> nodes, View<Job> jobs,
-                          int waiting, int nodeCount, int budget) {
-    int handled = 0;
-    while (waiting > 0 && handled < budget) {
+                          View<Pause> pause, int waiting, int nodeCount, int budget) {
+    int scanned = pause[0].scanned;
+    int left = pause[0].left;
+    int right = pause[0].right;
+    vec3 low = pause[0].low;
+    vec3 high = pause[0].high;
+    vec3 centreLow = pause[0].centreLow;
+    vec3 centreHigh = pause[0].centreHigh;
+    while (waiting > 0 && budget > 0) {
         waiting--;
         Job job = jobs[waiting];
-        handled += job.count;
-        int end = job.first + job.count;
-        vec3 low = {MISS, MISS, MISS};
-        vec3 high = {-MISS, -MISS, -MISS};
-        vec3 centreLow = low;
-        vec3 centreHigh = high;
-        for (int i = job.first; i < end; i++) {
+        if (scanned == 0) {
+            left = job.first;
+            right = job.first + job.count - 1;
+            low = vec3{MISS, MISS, MISS};
+            high = vec3{-MISS, -MISS, -MISS};
+            centreLow = low;
+            centreHigh = high;
+        }
+        int from = job.first + scanned;
+        int visits = job.count - scanned < budget ? job.count - scanned : budget;
+        for (int i = from; i < from + visits; i++) {
             int triangle = order[i];
             vec3 a = corners[triangle * 3];
             vec3 b = corners[triangle * 3 + 1];
@@ -97,8 +119,15 @@ KERNEL Progress buildSome(View<vec3> corners, View<vec3> centres, View<int> orde
             centreLow = min3(centreLow, centre);
             centreHigh = max3(centreHigh, centre);
         }
+        scanned += visits;
+        budget -= visits;
+        if (scanned < job.count) { // out of budget, so this job stays on top
+            waiting++;
+            break;
+        }
         if (job.count <= LEAF_SIZE) {
             nodes[job.node] = Node{low, high, job.first, job.count};
+            scanned = 0;
             continue;
         }
 
@@ -108,9 +137,9 @@ KERNEL Progress buildSome(View<vec3> corners, View<vec3> centres, View<int> orde
         if (size.y > size.x) axis = 1;
         if (size.z > along(size, axis)) axis = 2;
         float middle = (along(centreLow, axis) + along(centreHigh, axis)) * 0.5f;
-        int left = job.first;
-        int right = end - 1;
-        while (left <= right) {
+        int unsorted = right - left + 1;
+        int moves = unsorted < budget ? unsorted : budget;
+        for (int i = 0; i < moves; i++) { // each one settles one triangle
             int triangle = order[left];
             if (along(centres[triangle], axis) < middle) {
                 left++;
@@ -120,6 +149,11 @@ KERNEL Progress buildSome(View<vec3> corners, View<vec3> centres, View<int> orde
                 right--;
             }
         }
+        budget -= moves;
+        if (moves < unsorted) {
+            waiting++;
+            break;
+        }
         int leftCount = left - job.first;
         if (leftCount == 0 || leftCount == job.count) leftCount = divideDown(job.count, 2); // all in one spot
 
@@ -128,7 +162,9 @@ KERNEL Progress buildSome(View<vec3> corners, View<vec3> centres, View<int> orde
         jobs[waiting + 1] = Job{nodeCount, job.first, leftCount};
         waiting += 2;
         nodeCount += 2;
+        scanned = 0;
     }
+    pause[0] = Pause{scanned, left, right, low, high, centreLow, centreHigh};
     return Progress{waiting, nodeCount};
 }
 

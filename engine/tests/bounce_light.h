@@ -85,11 +85,12 @@ static void finish(Scene& scene) {
     const int count = int(scene.surfaceOf.size());
     std::vector<vec3> centres(count);
     std::vector<Job> jobs(128);
+    std::vector<Pause> pause(1);
     scene.order.resize(count), scene.nodes.resize(size_t(count) * 2), scene.triangles.resize(count);
     prepare({scene.corners.data()}, {centres.data()}, {scene.order.data()}, 0, count);
-    Progress progress = begin({jobs.data()}, count);
+    Progress progress = begin({jobs.data()}, {pause.data()}, count);
     while (progress.waiting > 0)
-        progress = buildSome({scene.corners.data()}, {centres.data()}, {scene.order.data()}, {scene.nodes.data()}, {jobs.data()}, progress.waiting, progress.nodeCount, 4000);
+        progress = buildSome({scene.corners.data()}, {centres.data()}, {scene.order.data()}, {scene.nodes.data()}, {jobs.data()}, {pause.data()}, progress.waiting, progress.nodeCount, 4000);
     pack({scene.corners.data()}, {scene.order.data()}, {scene.triangles.data()}, 0, count);
 }
 

@@ -129,10 +129,11 @@ local function measure(shape: buffer, count: number, rays: buffer, results: buff
 	local triangles: buffer = buffer.create(count * 36)
 	local centres: buffer = buffer.create(count * 12)
 	local jobs: buffer = buffer.create(128 * 12)
+	local pause: buffer = buffer.create(60)
 	Bvh.prepare(shape, centres, order, 0, count)
-	local waiting: number, nodeCount: number = Bvh.begin(jobs, count)
+	local waiting: number, nodeCount: number = Bvh.begin(jobs, pause, count)
 	while waiting > 0 do
-		waiting, nodeCount = Bvh.buildSome(shape, centres, order, nodes, jobs, waiting, nodeCount, 5000)
+		waiting, nodeCount = Bvh.buildSome(shape, centres, order, nodes, jobs, pause, waiting, nodeCount, 5000)
 	end
 	Bvh.pack(shape, order, triangles, 0, count)
 
