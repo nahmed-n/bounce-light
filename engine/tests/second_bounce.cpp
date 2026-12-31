@@ -14,7 +14,7 @@
 //                  it, N times over. No rays at all
 //   sky N          one bounce, but N rays during setup find how much sky each surface
 //                  sees. No extra rays at an update
-//   sky 4, reused N   both of those
+//   sky N, reused N   both of those
 //
 // The test, fixed before the first run. Brightness overall can be retuned, so each
 // way first gets the one scale that suits it best over everything. It is worth
@@ -351,7 +351,7 @@ int main(int argc, char** argv) {
         for (int s = 0; s < 3; s++)
             for (int i = 0; i < int(places[p].probes.size()); i++) cases.push_back({p, i, s, places[p].group + (s < 2 ? ", day" : ", night")});
 
-    std::vector<Way> ways = {{"one bounce", {}}, {"traced 1", {}}, {"traced 1, sky", {}}, {"traced 4", {}}, {"traced 4, sky", {}}, {"reused 1", {}}, {"reused 4", {}}, {"sky 1", {}}, {"sky 4", {}}, {"sky 4, reused 1", {}}, {"sky 4, reused 4", {}}};
+    std::vector<Way> ways = {{"one bounce", {}}, {"traced 1", {}}, {"traced 1, sky", {}}, {"traced 4", {}}, {"traced 4, sky", {}}, {"reused 1", {}}, {"reused 4", {}}, {"sky 1", {}}, {"sky 4", {}}, {"sky 4, reused 1", {}}, {"sky 4, reused 4", {}}, {"sky 1, reused 4", {}}};
     const size_t count = cases.size();
     for (Way& w : ways) w.values.resize(count);
     std::vector<Colour> truth(count), again(count);
@@ -380,8 +380,8 @@ int main(int argc, char** argv) {
     for (size_t c = 0; c < count;) {
         Place& place = places[cases[c].place];
         const size_t size = place.probes.size();
-        const int from[] = {0, 0, 8, 8}, to[] = {5, 6, 9, 10}, times[] = {1, 4, 1, 4};
-        for (int k = 0; k < 4; k++) {
+        const int from[] = {0, 0, 8, 8, 7}, to[] = {5, 6, 9, 10, 11}, times[] = {1, 4, 1, 4, 4};
+        for (int k = 0; k < 5; k++) {
             const auto start = ways[from[k]].values.begin() + c;
             const std::vector<Colour> values = reused(place, {start, start + size}, times[k]);
             std::copy(values.begin(), values.end(), ways[to[k]].values.begin() + c);
@@ -392,6 +392,7 @@ int main(int argc, char** argv) {
         for (size_t c = 0; c < count; c++) ways[w].rays += rays[w][c], ways[w].setup += setup[w][c];
     ways[5].rays = ways[6].rays = ways[0].rays;
     for (int k : {9, 10}) ways[k].rays = ways[8].rays, ways[k].setup = ways[8].setup;
+    ways[11].rays = ways[7].rays, ways[11].setup = ways[7].setup;
 
     double noise = 0, light = 0;
     for (size_t c = 0; c < count; c++) noise += std::fabs(most(truth[c]) - most(again[c])), light += most(again[c]);

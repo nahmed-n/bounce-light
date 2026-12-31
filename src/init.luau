@@ -27,6 +27,7 @@ export type Options = {
 	Threads: number?, -- each one keeps its own copy of the map
 	MinPartSize: number?, -- parts smaller than this are ignored
 	Interval: number?, -- seconds between checks for a changed sky
+	FullBounces: boolean?, -- follow light past the first bounce; truer indoors, and darker there
 	Sky: (() -> Sky)?, -- your own sun and sky; read from Lighting if left out
 }
 
@@ -62,6 +63,7 @@ local MAX_RANGE: number = 60 -- the most a PointLight allows; lights further apa
 local RANGE_CAP: number = 60 -- the most we use; lower is cheaper but overlaps less
 local REACH: number = 2.6 -- light range as a multiple of spacing; less leaves visible circles
 local SMALL_MAP: number = 5000 -- triangles; one thread is plenty below this
+local BOUNCES: number = 4 -- extra bounces with FullBounces; more add almost nothing
 local SETUP_SLICE: number = 0.008 -- seconds of setup work before letting a frame through
 
 local SUNLIGHT: Color3 = Color3.fromRGB(255, 240, 214)
@@ -150,6 +152,29 @@ local function startTeam(threads: number): Team
 	end
 	folder.Parent = script
 	return team
+end
+
+-- Adds the light that reached each probe by way of others. first holds red, green
+-- and blue for each probe; links says how much of it comes back.
+local function bounceOn(first: { number }, links: { { number } }): { number }
+	local light: { number } = first
+	for _ = 1, BOUNCES do
+		local after: { number } = table.clone(first)
+		for i, link: { number } in links do
+			local red: number, green: number, blue: number = 0, 0, 0
+			for at = 1, #link, 4 do
+				local from: number = link[at] * 3
+				red += light[from - 2] * link[at + 1]
+				green += light[from - 1] * link[at + 2]
+				blue += light[from] * link[at + 3]
+			end
+			after[i * 3 - 2] += red
+			after[i * 3 - 1] += green
+			after[i * 3] += blue
+		end
+		light = after
+	end
+	return light
 end
 
 -- The lowest surface that faces up below a point, or nil over empty space
@@ -277,12 +302,57 @@ function BounceLight.start(options: Options?): Run
 		Updates = 0,
 	}
 	local lights: { { PointLight | false } } = {} -- per thread, in its probe order
+	local fullBounces: boolean = chosen.FullBounces == true
+	local links: { { number } }? = nil -- per light, counted through the threads in order
+
+	-- Asks every thread where its probes borrow light from
+	local function linkLights(): { { number } }?
+		local countX: number = math.max(math.floor((high.X - low.X) / spacing), 1) -- as in findPlaces
+		local countZ: number = math.max(math.floor((high.Z - low.Z) / spacing), 1)
+		local grid: BounceTracing.Grid = {
+			x = low.X,
+			z = low.Z,
+			pitchX = (high.X - low.X) / countX,
+			pitchZ = (high.Z - low.Z) / countZ,
+			countX = countX,
+			countZ = countZ,
+			probes = table.create(countX * countZ, 0),
+		}
+		local count: number = 0
+		for i, list: { PointLight | false } in lights do
+			for k, light: PointLight | false in list do
+				if light then
+					count += 1
+					local place: Vector3 = shares[i][k]
+					local x: number = math.floor((place.X - grid.x) / grid.pitchX)
+					local z: number = math.floor((place.Z - grid.z) / grid.pitchZ)
+					grid.probes[x * countZ + z + 1] = count
+				end
+			end
+		end
+		local turn: number = nextTurn(team)
+		for _, actor: Actor in team.actors do
+			actor:SendMessage("Borrow", turn, grid)
+		end
+		if not collect(team) then
+			return nil
+		end
+		local all: { { number } } = table.create(count)
+		for i, list: { PointLight | false } in lights do
+			for k, light: PointLight | false in list do
+				if light then
+					table.insert(all, team.answers[i].values[k])
+				end
+			end
+		end
+		return all
+	end
 
 	if collect(team) then
 		local turn: number = nextTurn(team)
 		for i, actor: Actor in team.actors do
 			actor:SendMessage("World", world)
-			actor:SendMessage("Look", turn, shares[i])
+			actor:SendMessage("Look", turn, shares[i], fullBounces)
 			RunService.Heartbeat:Wait() -- each thread gets its own copy of the map, so one at a time
 		end
 		if collect(team) then
@@ -292,6 +362,9 @@ function BounceLight.start(options: Options?): Run
 					lights[i][k] = if usable then makeLight(share[k], range) else false
 					stats.Lights += if usable then 1 else 0
 				end
+			end
+			if fullBounces then
+				links = linkLights()
 			end
 		end
 	end
@@ -306,14 +379,25 @@ function BounceLight.start(options: Options?): Run
 			return false
 		end
 		local seconds: number = 0
+		local values: { number } = {} -- red, green and blue of every light in turn
 		for i, list: { PointLight | false } in lights do
 			local answer: Answer = team.answers[i]
 			seconds += answer.seconds
 			for k, light: PointLight | false in list do
 				if light then
-					local red: number = answer.values[k * 3 - 2]
-					local green: number = answer.values[k * 3 - 1]
-					local blue: number = answer.values[k * 3]
+					table.move(answer.values, k * 3 - 2, k * 3, #values + 1, values)
+				end
+			end
+		end
+		if links then
+			values = bounceOn(values, links)
+		end
+		local at: number = 0
+		for _, list: { PointLight | false } in lights do
+			for _, light: PointLight | false in list do
+				if light then
+					local red: number, green: number, blue: number = values[at + 1], values[at + 2], values[at + 3]
+					at += 3
 					local strongest: number = math.max(red, green, blue)
 					if strongest > 0 then
 						light.Color = Color3.new(red / strongest, green / strongest, blue / strongest)

@@ -25,6 +25,18 @@ export type Sky = {
 export type Probe = {
 	samples: buffer, -- per surface seen: point, normal, reflected colour, glow colour (f32)
 	sampleCount: number,
+	sky: buffer?, -- share of the sky each surface sees (f32); nil assumes nothing hides it
+}
+
+-- Where the usable probes are, for borrowing light between them
+export type Grid = {
+	x: number, -- the corner the cells start from
+	z: number,
+	pitchX: number,
+	pitchZ: number,
+	countX: number,
+	countZ: number,
+	probes: { number }, -- cell -> probe, 0 for none; along z first
 }
 
 local RAYS_PER_PROBE: number = 128
@@ -40,10 +52,26 @@ local function sphereDirection(index: number): (number, number, number)
 	return math.cos(angle) * ring, y, math.sin(angle) * ring
 end
 
+-- A direction leaving a surface, more often near its normal, as light arrives
+-- there. u and v run from 0 to 1.
+local function around(nx: number, ny: number, nz: number, u: number, v: number): (number, number, number)
+	local sx: number, sy: number, sz: number = nz, 0, -nx
+	if math.abs(ny) >= 0.9 then
+		sx, sy, sz = 0, -nz, ny
+	end
+	local size: number = math.sqrt(sx * sx + sy * sy + sz * sz)
+	sx, sy, sz = sx / size, sy / size, sz / size
+	local tx: number, ty: number, tz: number = ny * sz - nz * sy, nz * sx - nx * sz, nx * sy - ny * sx
+	local p: number, q: number = math.cos(v * 2 * math.pi) * math.sqrt(u), math.sin(v * 2 * math.pi) * math.sqrt(u)
+	local out: number = math.sqrt(1 - u)
+	return sx * p + tx * q + nx * out, sy * p + ty * q + ny * out, sz * p + tz * q + nz * out
+end
+
 local BounceTracing = { RAYS_PER_PROBE = RAYS_PER_PROBE }
 
--- Records what a probe can see; nil if it is stuck inside something
-function BounceTracing.look(world: World, x: number, y: number, z: number): Probe?
+-- Records what a probe can see; nil if it is stuck inside something. checkSky
+-- also finds which of the surfaces it sees are under open sky.
+function BounceTracing.look(world: World, x: number, y: number, z: number, checkSky: boolean?): Probe?
 	local scene: RayTracer.Scene = world.scene
 	local samples: buffer = buffer.create(RAYS_PER_PROBE * SAMPLE_BYTES)
 	local count: number = 0
@@ -79,12 +107,85 @@ function BounceTracing.look(world: World, x: number, y: number, z: number): Prob
 	if insideHits > RAYS_PER_PROBE / 3 then
 		return nil
 	end
-	return { samples = samples, sampleCount = count }
+	if not checkSky then
+		return { samples = samples, sampleCount = count }
+	end
+	-- One ray each is enough, because a probe averages up to 128 surfaces
+	local sky: buffer = buffer.create(RAYS_PER_PROBE * 4)
+	for i = 0, count - 1 do
+		local at: number = i * SAMPLE_BYTES
+		local dx: number, dy: number, dz: number = around(
+			buffer.readf32(samples, at + 12),
+			buffer.readf32(samples, at + 16),
+			buffer.readf32(samples, at + 20),
+			(i + 0.5) * 0.7548776662466927 % 1, -- spread evenly, and the same every time
+			(i + 0.5) * 0.5698402909980532 % 1
+		)
+		local _, blocker: number = RayTracer.trace(
+			scene,
+			buffer.readf32(samples, at),
+			buffer.readf32(samples, at + 4),
+			buffer.readf32(samples, at + 8),
+			dx,
+			dy,
+			dz,
+			MAX_DISTANCE,
+			true
+		)
+		buffer.writef32(sky, i * 4, if blocker < 0 then 1 else 0)
+	end
+	return { samples = samples, sampleCount = count, sky = sky }
+end
+
+-- How much of the light at other probes comes back through the surfaces this one
+-- sees: probe, red, green, blue, probe, red, ... It never changes, so once will do.
+function BounceTracing.borrow(probe: Probe, grid: Grid): { number }
+	local samples: buffer = probe.samples
+	local slotOf: { [number]: number } = {}
+	local shares: { number } = {}
+	for i = 0, probe.sampleCount - 1 do
+		local at: number = i * SAMPLE_BYTES
+		-- The four probes around the surface, nearer ones counting for more
+		local cellX: number = (buffer.readf32(samples, at) - grid.x) / grid.pitchX - 0.5
+		local cellZ: number = (buffer.readf32(samples, at + 8) - grid.z) / grid.pitchZ - 0.5
+		local x: number, z: number = math.floor(cellX), math.floor(cellZ)
+		local near: { number }, weights: { number } = {}, {}
+		local total: number = 0
+		for corner = 0, 3 do
+			local cx: number, cz: number = x + corner % 2, z + corner // 2
+			local weight: number = (1 - math.abs(cellX - cx)) * (1 - math.abs(cellZ - cz))
+			if weight > 0 and cx >= 0 and cz >= 0 and cx < grid.countX and cz < grid.countZ then
+				local other: number = grid.probes[cx * grid.countZ + cz + 1]
+				if other > 0 then
+					table.insert(near, other)
+					table.insert(weights, weight)
+					total += weight
+				end
+			end
+		end
+		for k, other: number in near do
+			local share: number = weights[k] / total / RAYS_PER_PROBE
+			local slot: number? = slotOf[other]
+			if not slot then
+				slot = #shares + 1
+				slotOf[other] = slot :: number
+				table.insert(shares, other)
+				for _ = 1, 3 do
+					table.insert(shares, 0)
+				end
+			end
+			for channel = 1, 3 do
+				shares[(slot :: number) + channel] += buffer.readf32(samples, at + 20 + channel * 4) * share
+			end
+		end
+	end
+	return shares
 end
 
 -- Average light arriving at a probe
 function BounceTracing.gather(world: World, probe: Probe, sky: Sky): (number, number, number)
 	local samples: buffer = probe.samples
+	local seen: buffer? = probe.sky
 	local lx: number, ly: number, lz: number = sky.toLight.X, sky.toLight.Y, sky.toLight.Z
 	local lightR: number = sky.light.R * sky.strength
 	local lightG: number = sky.light.G * sky.strength
@@ -118,7 +219,7 @@ function BounceTracing.gather(world: World, probe: Probe, sky: Sky): (number, nu
 		else
 			facing = 0
 		end
-		local open: number = 0.5 + 0.5 * ny -- surfaces facing up see more sky
+		local open: number = if seen then buffer.readf32(seen, i * 4) else 0.5 + 0.5 * ny -- surfaces facing up see more sky
 		red += buffer.readf32(samples, at + 24) * (lightR * facing + fillR * open) + buffer.readf32(samples, at + 36) * glow
 		green += buffer.readf32(samples, at + 28) * (lightG * facing + fillG * open) + buffer.readf32(samples, at + 40) * glow
 		blue += buffer.readf32(samples, at + 32) * (lightB * facing + fillB * open) + buffer.readf32(samples, at + 44) * glow

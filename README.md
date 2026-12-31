@@ -107,6 +107,7 @@ Lights reach 60 studs at most. They blend best when spacing is 24 or less, and B
 | `Height` | 0.7 x spacing, up to 16 | Studs above the ground |
 | `MaxLights` | 200 | Spacing grows to stay under this |
 | `Strength` | 1 | Brightness; 0.5 is half |
+| `FullBounces` | `false` | More accurate indoors, and darker there. Follows light past its first bounce, and checks which surfaces can see the sky |
 | `Threads` | 4, or 1 for tiny maps | Each keeps its own copy of the map |
 | `MinPartSize` | 1 | Parts smaller than this, in studs, are skipped |
 | `Interval` | 1.5 | Seconds between checks for a changed sky |

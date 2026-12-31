@@ -83,6 +83,7 @@ Then adjust BounceLight itself:
 |---|---|
 | Too strong or washed out | `Strength = 0.6` |
 | Too weak | `Strength = 1.5` |
+| Rooms are too bright deep inside | `FullBounces = true`. Setup takes about a tenth longer; updates cost about the same |
 | Patchy, with visible spots | A smaller `Spacing`, or more `Height` |
 | Coming through thin walls | A smaller `Spacing`, or thicker walls |
 | Too costly on weak devices | A smaller `MaxLights`, or light only part of the map with `Low` and `High` |

@@ -52,7 +52,7 @@ Last tracer result: the same triangle on all 100,000 rays, at most 0.00003 studs
 
 - `tests/range_model.py` models how shorter light ranges change overlap and brightness.
 - `tests/soft_sun.cpp` tests four rays toward the sun instead of one. It gave slightly steadier lights only with a sun much bigger than the real one, and cost four times the tracing, so it was not added.
-- `tests/second_bounce.cpp` compares ways to follow light for more than one bounce with a path tracer. Tracing a second bounce did not pass its test. Checking how much sky each surface sees during setup, then borrowing light from nearby probes, cut the error from 66% to 12% on fresh scenes with no extra rays at each update. It is not in the package yet.
+- `tests/second_bounce.cpp` compares ways to follow light for more than one bounce with a path tracer. Tracing a second bounce did not pass its test. Checking how much sky each surface sees during setup, then borrowing light from nearby probes, cut the error from 66% to 12% on fresh scenes with no extra rays at each update. The package has this as the `FullBounces` option, with one sky ray per surface. In a test building with four rooms, all 36 lights matched the C++ by day and by night, to within rounding.
 
 ### Thickness
 

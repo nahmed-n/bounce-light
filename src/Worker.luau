@@ -38,16 +38,26 @@ return function(actor: Actor, results: BindableEvent): ()
 	end)
 
 	-- Finds out what each probe can see. Values: whether it can be used.
-	actor:BindToMessageParallel("Look", function(turn: number, positions: { Vector3 }): ()
+	actor:BindToMessageParallel("Look", function(turn: number, positions: { Vector3 }, checkSky: boolean): ()
 		local current: BounceTracing.World = assert(world, "no world yet")
 		local usable: { boolean } = table.create(#positions, false)
 		local seconds: number = pace(#positions, function(i: number): ()
 			local at: Vector3 = positions[i]
-			local probe: BounceTracing.Probe? = BounceTracing.look(current, at.X, at.Y, at.Z)
+			local probe: BounceTracing.Probe? = BounceTracing.look(current, at.X, at.Y, at.Z, checkSky)
 			probes[i] = probe or false
 			usable[i] = probe ~= nil
 		end)
 		results:Fire(worker, turn, seconds, usable)
+	end)
+
+	-- Works out where each probe borrows light from. Values: one list per probe.
+	actor:BindToMessageParallel("Borrow", function(turn: number, grid: BounceTracing.Grid): ()
+		local lists: { { number } } = table.create(#probes)
+		local seconds: number = pace(#probes, function(i: number): ()
+			local probe: BounceTracing.Probe | false = probes[i]
+			lists[i] = if probe then BounceTracing.borrow(probe, grid) else {}
+		end)
+		results:Fire(worker, turn, seconds, lists)
 	end)
 
 	-- Works out the light at each probe. Values: red, green, blue, red, green, ...
