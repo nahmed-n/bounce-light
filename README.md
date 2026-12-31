@@ -48,6 +48,14 @@ For a sense of scale, here is what makers of well-known lighting systems publish
 
 All the tables, graphs and methods are in the [full comparison](docs/COMPARISON.md).
 
+## Also included: light through thin objects
+
+Leaves, candles and other thin meshes can glow when the sun is behind them, and go dark when something blocks it.
+
+![Moving round a candle, leaf and statue, with Roblox lighting alone and with the glow](docs/glow-orbit.gif)
+
+It is separate from the bounced light, so use either or both. You need to tag and bake each mesh, and turn on one Roblox setting. The [translucency guide](docs/TRANSLUCENCY.md) has the steps, costs and limits.
+
 ## When not to use it
 
 - **To get more FPS.** It improves how a game looks and costs a little speed.

@@ -20,6 +20,7 @@ flowchart LR
 | Has a day and night cycle | [Day and night](#day-and-night) |
 | Has its own sun or sky system | [Your own sky](#your-own-sky) |
 | Loads different maps or rounds | [Maps that change](#maps-that-change) |
+| Wants leaves, candles or ears to glow against the sun | [Light through thin objects](TRANSLUCENCY.md) |
 | Has its own lighting code and only needs the ray tracer | [Using the ray tracer directly](#using-the-ray-tracer-directly) |
 
 Every example here was run in Studio before it was added.
