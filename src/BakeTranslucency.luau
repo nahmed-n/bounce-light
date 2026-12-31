@@ -5,7 +5,7 @@
 --   require(game.ServerScriptService.BounceLight.BakeTranslucency)(workspace)
 -- Attributes you can set on the part:
 --   LightDepth: how many studs light travels inside before most of it is gone
---   MaskSize: pixels along each side of the mask, 16 to 256; 128 if left out
+--   MaskSize: pixels along each side of the masks, 16 to 128; 64 if left out
 -- Meshes must be closed, with texture coordinates that don't overlap. You can
 -- only bake meshes that you or the game's owner own.
 local AssetService = game:GetService("AssetService")
@@ -13,21 +13,22 @@ local CollectionService = game:GetService("CollectionService")
 local EncodingService = game:GetService("EncodingService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local ThicknessMask = require(script.Parent.ThicknessMask)
+local LightMasks = require(script.Parent.LightMasks)
 
 local TAG: string = "Translucent"
 local FOLDER_NAME: string = "BounceLightMasks"
 local MASK_NAME: string = "TranslucencyMask" -- attribute that links a part to its mask
+local CHUNK_LENGTH: number = 150000 -- a StringValue holds at most 200,000 characters
 local SLICE: number = 0.05 -- seconds of work before letting Studio draw
 
 local function toVector(value: Vector3): vector
 	return vector.create(value.X, value.Y, value.Z)
 end
 
-local function readShape(part: MeshPart): ThicknessMask.Shape
+local function readShape(part: MeshPart): LightMasks.Shape
 	local mesh: EditableMesh = AssetService:CreateEditableMeshAsync(part.MeshContent)
 	local scale: vector = toVector(part.Size) / toVector(part.MeshSize:Max(Vector3.one * 1e-6))
-	local shape: ThicknessMask.Shape = { points = {}, uvs = {}, corners = {}, uvCorners = {} }
+	local shape: LightMasks.Shape = { points = {}, uvs = {}, corners = {}, uvCorners = {} }
 	local pointOf: { [number]: number } = {}
 	for i, id: number in mesh:GetVertices() do
 		shape.points[i] = toVector(mesh:GetPosition(id)) * scale
@@ -65,9 +66,10 @@ return function(map: Instance): string
 		end
 	end
 
+	local totalLength: number = 0
 	local folder: Folder = Instance.new("Folder")
 	folder.Name = FOLDER_NAME
-	local nameOf: { [string]: string } = {} -- copies of the same mesh share a mask
+	local nameOf: { [string]: string } = {} -- copies of the same mesh share masks
 	local problems: { [string]: string } = {}
 	local baked: number, refused: number = 0, 0
 	for _, part: Instance in CollectionService:GetTagged(TAG) do
@@ -80,23 +82,32 @@ return function(map: Instance): string
 			continue
 		end
 		local depth: number = numberFrom(part, "LightDepth", 1, 0.01, 1000)
-		local size: number = math.floor(numberFrom(part, "MaskSize", 128, 16, 256))
+		local size: number = math.floor(numberFrom(part, "MaskSize", 64, 16, 128))
 		local id: string = if part.MeshId ~= "" then part.MeshId else part:GetFullName()
 		local key: string = string.format("%s %.3f %.3f %.3f %.3f %d", id, part.Size.X, part.Size.Y, part.Size.Z, depth, size)
 		if not nameOf[key] and not problems[key] then
 			local ok: boolean, result: unknown = pcall(function(): string?
-				local shape: ThicknessMask.Shape = readShape(part)
-				local problem: string? = ThicknessMask.problem(shape)
+				local shape: LightMasks.Shape = readShape(part)
+				local problem: string? = LightMasks.problem(shape)
 				if problem then
 					return problem
 				end
-				local mask: buffer = ThicknessMask.bake(shape, size, depth, rest)
-				local squeezed: buffer = EncodingService:CompressBuffer(mask, Enum.CompressionAlgorithm.Zstd, 19)
-				local saved: StringValue = Instance.new("StringValue")
+				local masks: buffer = LightMasks.bake(shape, size, depth, rest)
+				local squeezed: buffer = EncodingService:CompressBuffer(masks, Enum.CompressionAlgorithm.Zstd, 19)
+				local text: string = buffer.tostring(EncodingService:Base64Encode(squeezed))
+				local saved: Folder = Instance.new("Folder")
 				baked += 1
+				totalLength += #text
 				saved.Name = `Mask{baked}`
-				saved.Value = buffer.tostring(EncodingService:Base64Encode(squeezed))
+				for first = 1, #text, CHUNK_LENGTH do
+					local chunk: StringValue = Instance.new("StringValue")
+					chunk.Name = "Chunk" .. (first // CHUNK_LENGTH + 1)
+					chunk.Value = string.sub(text, first, first + CHUNK_LENGTH - 1)
+					chunk.Parent = saved
+				end
 				saved:SetAttribute("Size", size)
+				saved:SetAttribute("Directions", LightMasks.DIRECTIONS)
+				saved:SetAttribute("Chunks", #saved:GetChildren())
 				saved.Parent = folder
 				nameOf[key] = saved.Name
 				return nil
@@ -118,7 +129,7 @@ return function(map: Instance): string
 		previous:Destroy()
 	end
 	folder.Parent = ReplicatedStorage
-	local summary: string = `Baked {baked} translucency masks, refused {refused} parts`
+	local summary: string = `Baked light masks for {baked} meshes into {totalLength // 1024} KB, refused {refused} parts`
 	print("[BounceLight] " .. summary)
 	return summary
 end

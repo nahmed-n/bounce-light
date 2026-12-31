@@ -1,5 +1,8 @@
 // Checks the glow against a simulation of light scattering inside a solid.
-//   translucency_reference <file from translucency_meshes.py> [paths per point] [share of light kept per scatter]
+//   translucency_reference <file from translucency_meshes.py> [paths per point]
+//       [share of light kept per scatter] [baked masks]
+// Baked masks are files called <this><mesh name>.bin: the bytes LightMasks.bake
+// returned in Studio, unpacked. [share of light kept per scatter]
 // Follows random paths through a cloudy material, as offline renderers do. The
 // material is chosen so light fades by the same amount per stud as LightDepth.
 // Light isn't bent at the surface, and the sky is left out.
@@ -19,12 +22,14 @@ static double ALBEDO = 0.95; // share of light that survives each scatter
 
 struct Mesh {
     std::vector<vec3> points, normals; // normals are smoothed, one per point
-    std::vector<int> corners;
+    std::vector<double> uvs;           // two per texture point
+    std::vector<int> corners, uvCorners;
     std::vector<Node> nodes;
     std::vector<Triangle> triangles;
 };
 struct Sample {
     vec3 at, face, smooth;
+    double u, v;
 };
 struct Random { // one per thread
     uint64_t state;
@@ -51,10 +56,16 @@ static Mesh load(const std::vector<uint8_t>& raw) {
     mesh.points.resize(counts[0]);
     std::memcpy(mesh.points.data(), raw.data() + 12, size_t(counts[0]) * 12);
     const uint8_t* faces = raw.data() + 12 + size_t(counts[0]) * 12 + size_t(counts[1]) * 4;
+    for (uint32_t i = 0; i < counts[1] * 2; i++) {
+        uint16_t value;
+        std::memcpy(&value, faces - size_t(counts[1]) * 4 + size_t(i) * 2, 2);
+        mesh.uvs.push_back(value / 65535.0);
+    }
     for (uint32_t i = 0; i < counts[2] * 3; i++) {
-        uint16_t point;
-        std::memcpy(&point, faces + size_t(i) * 4, 2);
-        mesh.corners.push_back(point);
+        uint16_t pair[2];
+        std::memcpy(pair, faces + size_t(i) * 4, 4);
+        mesh.corners.push_back(pair[0]);
+        mesh.uvCorners.push_back(pair[1]);
     }
     finish(mesh);
     return mesh;
@@ -100,14 +111,17 @@ static std::vector<Sample> choosePoints(const Mesh& mesh, float gap) {
         const vec3 a = mesh.points[ia], ab = mesh.points[ib] - a, ac = mesh.points[ic] - a;
         const vec3 face = unitOf(cross(ab, ac));
         const vec3 smooth = unitOf(mesh.normals[ia] * (1 - s - u) + mesh.normals[ib] * s + mesh.normals[ic] * u);
-        out.push_back({a + ab * s + ac * u - face * gap, face, smooth});
+        double at[2] = {0, 0};
+        for (int k = 0; k < 2; k++)
+            at[k] = mesh.uvs[mesh.uvCorners[t] * 2 + k] * (1 - s - u) + mesh.uvs[mesh.uvCorners[t + 1] * 2 + k] * s + mesh.uvs[mesh.uvCorners[t + 2] * 2 + k] * u;
+        out.push_back({a + ab * s + ac * u - face * gap, face, smooth, at[0], at[1]});
     }
     return out;
 }
 
 static Thickness through(Mesh& mesh, vec3 from, vec3 direction) { return thickness({mesh.nodes.data()}, {mesh.triangles.data()}, from, direction); }
 
-// What the game uses: thickness only, averaged over directions into the solid
+// Our first version: thickness only, averaged over directions into the solid
 static double thicknessGlow(Mesh& mesh, const Sample& p, double depth) {
     double total = 0, weights = 0;
     for (int i = 0; i < 64; i++) {
@@ -122,7 +136,7 @@ static double thicknessGlow(Mesh& mesh, const Sample& p, double depth) {
     }
     return weights > 0 ? total / weights : 0;
 }
-// The sun-traced version we decided against
+// Tracing towards the sun while the game runs
 static double sunGlow(Mesh& mesh, const Sample& p, vec3 sun, double depth) {
     if (dot(p.face, sun) >= 0) return 0;
     const Thickness t = through(mesh, p.at, sun);
@@ -173,6 +187,25 @@ static double blendedGlow(Mesh& mesh, const Sample& p, vec3 sun, double depth, i
     return weights > 0 ? total / weights : 0;
 }
 
+// The same, but read from the masks made in Studio, the way the game does
+static double gameGlow(const std::vector<uint8_t>& masks, const Sample& p, vec3 sun) {
+    const int size = int(std::lround(std::sqrt(masks.size() / 32.0)));
+    const double x = std::clamp(p.u * size - 0.5, 0.0, size - 1.0), y = std::clamp(p.v * size - 0.5, 0.0, size - 1.0);
+    const int left = std::min(int(x), size - 2), top = std::min(int(y), size - 2);
+    const double fx = x - left, fy = y - top, narrow = std::cos(std::sqrt(4 * PI / 32) * 1.15);
+    double total = 0, weights = 0;
+    for (int i = 0; i < 32; i++) {
+        const double h = 1 - (i + 0.5) * 2 / 32, ring = std::sqrt(1 - h * h), turn = i * 2.399963229728653;
+        double weight = dot(vec3{float(std::cos(turn) * ring), float(h), float(std::sin(turn) * ring)}, sun) - narrow;
+        if (weight <= 0) continue;
+        weight *= weight;
+        const uint8_t* m = &masks[size_t(i) * size * size + top * size + left];
+        total += weight * ((m[0] * (1 - fx) + m[1] * fx) * (1 - fy) + (m[size] * (1 - fx) + m[size + 1] * fx) * fy) / 255;
+        weights += weight;
+    }
+    return total / weights;
+}
+
 // A thick block lit from straight above has a known answer: Chandrasekhar's
 // H function gives the share of light that comes back out
 static bool checkKnownAnswer(int paths) {
@@ -195,7 +228,7 @@ static bool checkKnownAnswer(int paths) {
             for (int i = 0; i < 200; i++) h[i] = (h[i] + solve(mu[i])) / 2;
         const double exact = 1 - solve(1) * std::sqrt(1 - albedo);
         Random next{99};
-        const Sample top{{1, 19.999f, 2}, {0, 1, 0}, {0, 1, 0}};
+        const Sample top{{1, 19.999f, 2}, {0, 1, 0}, {0, 1, 0}, 0, 0};
         const double ours = scatteredLight(box, top, {0, 1, 0}, 0.4, paths, next);
         const bool good = std::fabs(ours - exact) < 0.02 * exact;
         pass = pass && good;
@@ -245,6 +278,11 @@ int main(int argc, char** argv) {
         suns.push_back(unitOf({0.3f, 1, 0.2f}));
         if (depth < 0.5) suns.push_back(unitOf({0.3f, -1, 0.2f}));
 
+        std::vector<uint8_t> masks;
+        if (argc > 4) {
+            std::ifstream saved(std::string(argv[4]) + name + ".bin", std::ios::binary);
+            masks.assign(std::istreambuf_iterator<char>(saved), {});
+        }
         const size_t cells = points.size() * suns.size();
         std::vector<double> real(cells), again(cells), thick(cells), traced(cells), blend8(cells), blend16(cells), blend32(cells), blend64(cells);
         const int workers = std::max(1, int(std::thread::hardware_concurrency()) / 2); // leave the computer usable
@@ -266,17 +304,22 @@ int main(int argc, char** argv) {
         for (std::thread& t : threads) t.join();
 
         // Only the side facing away from the sun: Roblox already lights the other side
-        std::vector<double> truth, first, second, a, b, flat, b8, b16, b32, b64;
+        std::vector<double> game, truth, first, second, a, b, flat, b8, b16, b32, b64;
         for (size_t i = 0; i < cells; i++) {
             if (dot(points[i / suns.size()].face, suns[i % suns.size()]) >= 0) continue;
             truth.push_back((real[i] + again[i]) / 2), first.push_back(real[i]), second.push_back(again[i]);
             b8.push_back(blend8[i]), b16.push_back(blend16[i]), b32.push_back(blend32[i]), b64.push_back(blend64[i]);
+            if (!masks.empty()) game.push_back(gameGlow(masks, points[i / suns.size()], suns[i % suns.size()]));
             a.push_back(thick[i]), b.push_back(traced[i]), flat.push_back(1);
         }
         std::printf("%s: %zu shaded points\n", name, truth.size());
         const Fit noise = fit(second, first), fa = fit(a, truth), fb = fit(b, truth), fc = fit(flat, truth);
         std::printf("  simulation against itself   error %3.0f%%  match %.2f\n", noise.error * 100, noise.match);
-        std::printf("  thickness mask (in game)    error %3.0f%%  match %.2f  strength %.3f\n", fa.error * 100, fa.match, fa.scale);
+        if (!game.empty()) {
+            const Fit f = fit(game, truth);
+            std::printf("  THE GAME'S OWN MASKS        error %3.0f%%  match %.2f  strength %.3f\n", f.error * 100, f.match, f.scale);
+        }
+        std::printf("  one thickness mask          error %3.0f%%  match %.2f  strength %.3f\n", fa.error * 100, fa.match, fa.scale);
         std::printf("  traced towards the sun      error %3.0f%%  match %.2f  strength %.3f\n", fb.error * 100, fb.match, fb.scale);
         const char* labels[4] = {" 8", "16", "32", "64"};
         const std::vector<double>* sets[4] = {&b8, &b16, &b32, &b64};

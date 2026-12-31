@@ -1,6 +1,9 @@
 --!strict
--- Runs on each player's device. Gives every baked "Translucent" part a glow
--- mask, and brightens it when the sun is behind it and nothing is in the way.
+--!native
+--!optimize 2
+-- Runs on each player's device. Gives every baked "Translucent" part a glow that
+-- follows the sun, and dims it when something is in the way. The masks baked for
+-- the nearest few sun directions are blended into one image per part.
 -- Attributes you can set on a part:
 --   LightTint: the colour of light coming through; made from its own colour if left out
 --   LightStrength: 1 is normal
@@ -24,19 +27,34 @@ local SUN_DISTANCE: number = 1000 -- studs to look for something blocking the su
 local MOST_BLOCKERS: number = 4 -- see-through things one ray may pass
 local FADE_SPEED: number = 8 -- higher follows changes faster
 local FULL_GLOW: number = 2.5 -- emissive strength with the sun straight behind
-local FRONT_GLOW: number = 0.15 -- share left when the sun is behind the camera
+local FRONT_GLOW: number = 0.05 -- share left when the sun is behind the camera
+local REPAINT_ANGLE: number = math.cos(math.rad(2)) -- how far the sun may move before repainting
+local BLENDED: number = 6 -- masks mixed at once; at most this many are close enough to matter
 local MOONLIGHT: number = 0.12
 local SUN_COLOUR: Color3 = Color3.fromRGB(255, 240, 214)
 local SUNSET: Color3 = Color3.fromRGB(255, 150, 95)
 local MOON_COLOUR: Color3 = Color3.fromRGB(150, 175, 255)
 
+type Masks = {
+	size: number,
+	values: buffer, -- one byte per pixel, one whole mask after another
+	directions: { Vector3 }, -- the sun direction each mask was baked for
+	narrow: number, -- masks further from the sun than this are left out
+	through: number, -- average share of light that gets out the other side
+}
+
+type Choice = { weight: number, start: number } -- start is where the mask begins
+
 type Entry = {
 	part: MeshPart,
+	masks: Masks,
+	image: EditableImage,
+	pixels: buffer,
+	paintedFor: Vector3?, -- the sun direction in the image now, as the part sees it
 	surface: SurfaceAppearance,
 	original: SurfaceAppearance?, -- put back when the part stops glowing
 	tint: Color3,
 	strength: number,
-	through: number, -- share of light that gets out the other side, on average
 	shown: number,
 	updated: number,
 	blockedBy: RaycastParams,
@@ -45,8 +63,7 @@ type Entry = {
 local entries: { Entry } = {}
 local entryOf: { [Instance]: Entry } = {}
 local loading: { [Instance]: boolean } = {}
-local masks: { [string]: EditableImage } = {}
-local averages: { [string]: number } = {} -- of each mask, 0 to 1
+local allMasks: { [string]: Masks } = {}
 local pictures: { [string]: EditableImage } = {}
 local warned: { [string]: boolean } = {}
 local nextEntry: number = 1
@@ -74,35 +91,97 @@ local function blank(): EditableImage?
 	return image
 end
 
--- One image per mask, however many parts use it
-local function loadMask(name: string): EditableImage?
-	if masks[name] then
-		return masks[name]
+-- Copies of a mesh share its masks
+local function loadMasks(name: string): Masks?
+	if allMasks[name] then
+		return allMasks[name]
 	end
 	local saved: Instance? = folder:WaitForChild(name, 10)
-	if not saved or not saved:IsA("StringValue") then
+	if not saved then
 		return nil
 	end
-	local packed: buffer = EncodingService:Base64Decode(buffer.fromstring(saved.Value))
+	local chunks: { string } = {}
+	for i = 1, saved:GetAttribute("Chunks") :: number do
+		local chunk: Instance? = saved:WaitForChild("Chunk" .. i, 10)
+		if not chunk or not chunk:IsA("StringValue") then
+			return nil
+		end
+		chunks[i] = chunk.Value
+	end
+	if allMasks[name] then
+		return allMasks[name] -- another part loaded them while this one waited
+	end
+	local packed: buffer = EncodingService:Base64Decode(buffer.fromstring(table.concat(chunks)))
 	local values: buffer = EncodingService:DecompressBuffer(packed, Enum.CompressionAlgorithm.Zstd)
-	local size: number = saved:GetAttribute("Size") :: number
-	local pixels: buffer = buffer.create(size * size * 4)
+	local count: number = saved:GetAttribute("Directions") :: number
+	local directions: { Vector3 } = {}
+	for i = 0, count - 1 do -- the same directions as LightMasks
+		local y: number = 1 - (i + 0.5) * 2 / count
+		local ring: number = math.sqrt(1 - y * y)
+		local angle: number = i * 2.399963229728653
+		directions[i + 1] = Vector3.new(math.cos(angle) * ring, y, math.sin(angle) * ring)
+	end
+	local total: number, lit: number = 0, 0
+	for at = 0, buffer.len(values) - 1, 7 do -- a sample is plenty for an average
+		local value: number = buffer.readu8(values, at)
+		if value > 0 then
+			total += value
+			lit += 1
+		end
+	end
+	local result: Masks = {
+		size = saved:GetAttribute("Size") :: number,
+		values = values,
+		directions = directions,
+		narrow = math.cos(math.sqrt(4 * math.pi / count) * 1.15),
+		through = total / math.max(lit, 1) / 255,
+	}
+	allMasks[name] = result
+	return result
+end
+
+-- Mixes the masks baked nearest to the sun into the part's image
+local function paint(entry: Entry, sun: Vector3): ()
+	local masks: Masks = entry.masks
+	local chosen: { Choice } = {}
+	local size: number = masks.size * masks.size
 	local total: number = 0
-	for i = 0, size * size - 1 do
-		local value: number = buffer.readu8(values, i)
-		total += value
-		buffer.writeu32(pixels, i * 4, value * 0x010101 + 0xFF000000)
+	for i, direction: Vector3 in masks.directions do
+		local weight: number = direction:Dot(sun) - masks.narrow
+		if weight > 0 then
+			table.insert(chosen, { weight = weight * weight, start = (i - 1) * size })
+			total += weight * weight
+		end
 	end
-	averages[name] = total / (size * size * 255)
-	if masks[name] then
-		return masks[name] -- another part loaded it while this one waited
+	if #chosen > BLENDED then
+		table.sort(chosen, function(a: Choice, b: Choice): boolean
+			return a.weight > b.weight
+		end)
+		total = 0
+		for i = 1, BLENDED do
+			total += chosen[i].weight
+		end
 	end
-	local image: EditableImage? = AssetService:CreateEditableImage({ Size = Vector2.new(size, size) })
-	if image then
-		image:WritePixelsBuffer(Vector2.zero, image.Size, pixels)
-		masks[name] = image
+	local starts: { number }, weights: { number } = {}, {}
+	for i = 1, BLENDED do
+		local one: Choice? = chosen[i]
+		starts[i] = if one then one.start else 0
+		weights[i] = if one then one.weight / total else 0
 	end
-	return image
+	local values: buffer, pixels: buffer = masks.values, entry.pixels
+	local a: number, b: number, c: number, d: number, e: number, f: number = table.unpack(starts)
+	local wa: number, wb: number, wc: number, wd: number, we: number, wf: number = table.unpack(weights)
+	for i = 0, size - 1 do
+		local value: number = buffer.readu8(values, a + i) * wa
+			+ buffer.readu8(values, b + i) * wb
+			+ buffer.readu8(values, c + i) * wc
+			+ buffer.readu8(values, d + i) * wd
+			+ buffer.readu8(values, e + i) * we
+			+ buffer.readu8(values, f + i) * wf
+		buffer.writeu32(pixels, i * 4, (value + 0.5) // 1 * 0x010101 + 0xFF000000)
+	end
+	entry.image:WritePixelsBuffer(Vector2.zero, entry.image.Size, pixels)
+	entry.paintedFor = sun
 end
 
 -- Surfaces made by scripts only take images, so existing textures are loaded as
@@ -178,6 +257,7 @@ local function remove(part: Instance): ()
 		entries[#entries] = nil
 	end
 	entry.surface:Destroy()
+	entry.image:Destroy()
 	if entry.original and part.Parent then
 		entry.original.Parent = part
 	end
@@ -201,11 +281,15 @@ local function add(part: Instance): ()
 	end
 	loading[part] = true
 	local ok: boolean, problem: unknown = pcall(function(): ()
-		local mask: EditableImage? = loadMask(name)
-		assert(mask, "its mask is missing, or this device has no memory left for editable images")
+		local masks: Masks? = loadMasks(name)
+		assert(masks, "its masks are missing; run BakeTranslucency again")
+		local size: Vector2 = Vector2.new(masks.size, masks.size)
+		local image: EditableImage? = AssetService:CreateEditableImage({ Size = size })
+		assert(image, "this device has no memory left for editable images")
 		local original: SurfaceAppearance? = part:FindFirstChildOfClass("SurfaceAppearance")
-		local surface: SurfaceAppearance = makeSurface(part, original, mask)
+		local surface: SurfaceAppearance = makeSurface(part, original, image)
 		if not part:IsDescendantOf(Workspace) or isOff() then
+			image:Destroy()
 			surface:Destroy() -- it left, or the effect was switched off, while loading
 			return
 		end
@@ -219,11 +303,14 @@ local function add(part: Instance): ()
 		local strength: unknown = part:GetAttribute("LightStrength")
 		local entry: Entry = {
 			part = part,
+			masks = masks,
+			image = image,
+			pixels = buffer.create(masks.size * masks.size * 4),
+			paintedFor = nil,
 			surface = surface,
 			original = original,
 			tint = tintFor(part),
 			strength = if type(strength) == "number" then math.max(strength, 0) else 1,
-			through = averages[name] or 0.5,
 			shown = 0,
 			updated = os.clock(),
 			blockedBy = ignore,
@@ -249,7 +336,7 @@ local function sunlightAt(point: Vector3, toSun: Vector3, blockedBy: RaycastPara
 		local thing: Instance = hit.Instance
 		local other: Entry? = entryOf[thing]
 		if other then
-			light *= other.through -- leaves in front of leaves still let some light by
+			light *= other.masks.through -- leaves in front of leaves still let some light by
 		elseif thing:IsA("BasePart") and thing.CastShadow and thing.Transparency < 0.5 then
 			return 0
 		end
@@ -296,6 +383,9 @@ local function step(): ()
 	local camera: Camera? = Workspace.CurrentCamera
 	local eye: Vector3 = if camera then camera.CFrame.Position else Vector3.zero
 	local now: number = os.clock()
+	local stalest: Entry? = nil
+	local stalestSun: Vector3 = Vector3.zero
+	local stalestMatch: number = REPAINT_ANGLE
 
 	for _ = 1, math.ceil(#entries / FRAMES_PER_ROUND) do
 		if nextEntry > #entries then
@@ -311,6 +401,16 @@ local function step(): ()
 			local seen: number = FRONT_GLOW + (1 - FRONT_GLOW) * facing * facing * (3 - 2 * facing)
 			goal = seen * power * entry.strength * FULL_GLOW * sunlightOn(entry, toLight)
 		end
+		if goal > 0.01 then
+			local sun: Vector3 = entry.part.CFrame:VectorToObjectSpace(toLight)
+			local match: number = if entry.paintedFor then entry.paintedFor:Dot(sun) else -2
+			if match < stalestMatch then
+				stalest, stalestSun, stalestMatch = entry, sun, match
+			end
+		end
+		if not entry.paintedFor then
+			goal = 0 -- stays dark until its first image is ready
+		end
 		entry.shown += (goal - entry.shown) * (1 - math.exp(-(now - entry.updated) * FADE_SPEED))
 		entry.updated = now
 		if math.abs(entry.surface.EmissiveStrength - entry.shown) > 0.004 then
@@ -318,6 +418,9 @@ local function step(): ()
 			entry.surface.EmissiveTint =
 				Color3.new(entry.tint.R * colour.R, entry.tint.G * colour.G, entry.tint.B * colour.B)
 		end
+	end
+	if stalest then
+		paint(stalest, stalestSun) -- Roblox shows one changed image per frame, so there's no use doing more
 	end
 end
 
