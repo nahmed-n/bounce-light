@@ -91,9 +91,13 @@ Set it to `nil` to switch it back on.
 | Graphics time, sun still | 3.60 ms | 3.12 ms: no measurable increase |
 | Graphics time, sun moving | 3.84 ms | 4.26 ms |
 | Draw calls | 7 | 80 |
-| Memory | | About 12 MB more |
+| Memory | | About 5 MB more, if copies share images |
 
 It stayed at 60 FPS. **Draw calls are the thing to watch**, because each glowing object is drawn on its own. On phones, start with a few objects and test. The [phone test](../phone-test/README.md) measures this for you.
+
+**Turn copies the same way where you can.** Copies of a mesh that face the same way share one glow image, so 100 objects can need as few as 3 images. A copy that turns away gets its own. 100 objects that all faced different ways added up to about 95 MB while the camera moved, so keep those numbers low on phones.
+
+> **Update if you downloaded this before 31 December 2026.** The first version kept using more memory as the camera moved: 274 MB in a minute with 100 objects. In the same test, this version added 3 MB and then stopped. Replace the package in your game; you don't need to bake again.
 
 Each different mesh adds roughly 80 to 130 KB to your place, which players download when they join.
 
@@ -110,7 +114,7 @@ It gets the look right, but not exact brightness. Thick, complicated shapes are 
 
 ## How it works
 
-For 32 sun directions, the baker traces how much solid lies between each point of the mesh and the sun. Thin places let more light out. In the game, each player's device blends the masks nearest the real sun into the surface's glow, and uses Roblox's raycasts to see whether the sun is blocked. Nothing is ray traced by BounceLight while the game runs.
+For 32 sun directions, the baker traces how much solid lies between each point of the mesh and the sun. Thin places let more light out. In the game, each player's device blends the masks nearest the real sun into the surface's glow, one image for all copies that face the same way. It uses Roblox's raycasts to see whether the sun is blocked. Nothing is ray traced by BounceLight while the game runs.
 
 | The sun moving | A wall in front of the sun |
 |---|---|

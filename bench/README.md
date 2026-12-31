@@ -2,7 +2,20 @@
 
 Compares three light ranges on the same scene, to see whether a shorter range saves graphics time. The scene is 901 plain blocks at night with about 90 lights, the size described in [PERFORMANCE.md](../docs/PERFORMANCE.md). The original scene was never saved, so **don't compare these numbers with the old ones**.
 
-**Not run in Studio yet.** Only the summary script has been tested, on made-up data.
+## What it found
+
+**It failed its own noise check** on a laptop with an NVIDIA RTX 2000 Ada: the same setting differed from itself by 0.20 ms at street level and 0.24 ms from above. The scene is so light that the graphics chip kept changing speed. It may work better on a PC with a fixed graphics clock.
+
+So the ranges were compared another way: eight dimmer copies of every light, switching setting every second for 18 rounds. This assumes stacked lights cost the same as spread ones.
+
+| Range | Cost of the lights, street | Cost of the lights, overhead | Street floor brightness |
+|---|---|---|---|
+| 57 studs | 5.1% less | 7.4% less | 1.0% lower |
+| 54 studs | 9.8% less | 14.2% less | 2.7% lower |
+
+The lights are only part of a frame, so 54 studs would save roughly 3 to 5% of all graphics time at street level. **The default is still 60**, until there are results from phones.
+
+## The files
 
 | File | What it is |
 |---|---|

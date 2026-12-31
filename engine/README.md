@@ -48,6 +48,11 @@ To test the `thickness` kernel, do the same with `ThicknessTest` and `out\compar
 
 Last tracer result: the same triangle on all 100,000 rays, at most 0.00003 studs apart, and no wrong answers on 10,000 rays checked against every triangle.
 
+### Two studies
+
+- `tests/range_model.py` models how shorter light ranges change overlap and brightness.
+- `tests/soft_sun.cpp` tests four rays toward the sun instead of one. It gave slightly steadier lights only with a sun much bigger than the real one, and cost four times the tracing, so it was not added.
+
 ### Thickness
 
 `thickness` measures how much solid a ray passes through. `src/LightMasks.luau` uses it to work out how light shines through thin objects. `tests/translucency_meshes.py` makes the candle, leaf and statue used to test that, in Blender, and `tests/translucency_reference.cpp` checks the glow against a physical light simulation.

@@ -15,6 +15,7 @@ Measured on 30 December 2026 in Roblox Studio 0.751, on one Windows laptop with 
 
 - **89 lights add about 0.7 ms of GPU time a frame.** A 60 FPS frame has 16.7 ms.
 - They add no draw calls and no measurable CPU time.
+- The original scene was not saved. [`bench/`](../bench/README.md) has a repeatable replacement of the same size, and a comparison of shorter light ranges. Don't compare its numbers with these.
 - A phone's graphics chip is much slower. If phones struggle, lower `MaxLights` or light a smaller area.
 
 ## The server

@@ -70,7 +70,8 @@ type Team = {
 local PATIENCE: number = 30 -- seconds to wait for a thread before giving up on it
 local LIGHT_SCALE: number = 1.8
 local MAX_BRIGHTNESS: number = 0.8
-local MAX_RANGE: number = 60 -- the most a PointLight allows
+local MAX_RANGE: number = 60 -- the most a PointLight allows; lights further apart than this can't blend
+local RANGE_CAP: number = 60 -- the most we use; lower is cheaper but overlaps less
 local REACH: number = 2.6 -- light range as a multiple of spacing; less leaves visible circles
 local SMALL_MAP: number = 5000 -- triangles; one thread is plenty below this
 local SETUP_SLICE: number = 0.008 -- seconds of setup work before letting a frame through
@@ -261,7 +262,7 @@ function BounceLight.start(options: Options?): Run
 	local wanted: number = chosen.Spacing or 24
 	local spacing: number = math.max(wanted, math.sqrt(area / math.max(chosen.MaxLights or 200, 1)))
 	local height: number = chosen.Height or math.min(spacing * 0.7, 16)
-	local range: number = math.min(spacing * REACH, MAX_RANGE)
+	local range: number = math.min(spacing * REACH, RANGE_CAP)
 	-- The more lights overlap, the dimmer each one has to be
 	local scale: number = LIGHT_SCALE * strength / (1 + 0.79 * math.max(range / spacing - 1.05, 0))
 	if spacing > MAX_RANGE then
@@ -2015,7 +2016,8 @@ load(package:WaitForChild("Worker"))(actor, run:WaitForChild("Results") :: Binda
 --!optimize 2
 -- Runs on each player's device. Gives every baked "Translucent" part a glow that
 -- follows the sun, and dims it when something is in the way. The masks baked for
--- the nearest few sun directions are blended into one image per part.
+-- the nearest few sun directions are blended into one image, which copies of a
+-- mesh share while they face the same way.
 -- Attributes you can set on a part:
 --   LightTint: the colour of light coming through; made from its own colour if left out
 --   LightStrength: 1 is normal
@@ -2040,7 +2042,16 @@ local MOST_BLOCKERS: number = 4 -- see-through things one ray may pass
 local FADE_SPEED: number = 8 -- higher follows changes faster
 local FULL_GLOW: number = 2.5 -- emissive strength with the sun straight behind
 local FRONT_GLOW: number = 0.05 -- share left when the sun is behind the camera
+-- Roblox keeps another copy of the material for every new strength and tint, so smooth
+-- fades would fill the memory. Rounding to steps this fine doesn't show.
+local GLOW_STEPS: number = 32 -- per 1 of strength, and across the sunset colours
 local REPAINT_ANGLE: number = math.cos(math.rad(2)) -- how far the sun may move before repainting
+-- Parts share an image if their rotations round to the same numbers. Steps of 1/256
+-- keep them within 0.55 degrees of it, and a part that turns more than 1 degree away
+-- leaves. Both are well under the 2 degrees above, so one repaint suits every member.
+local TURN_STEPS: number = 256
+local LEAVE_ANGLE: number = math.cos(math.rad(1))
+local MOST_IDLE: number = 16 -- unused images kept for parts that come back, as new ones need new material copies
 local BLENDED: number = 6 -- masks mixed at once; at most this many are close enough to matter
 local MOONLIGHT: number = 0.12
 local SUN_COLOUR: Color3 = Color3.fromRGB(255, 240, 214)
@@ -2057,17 +2068,27 @@ type Masks = {
 
 type Choice = { weight: number, start: number } -- start is where the mask begins
 
+-- One image, and the parts that show it
+type Group = {
+	key: string?, -- nil if no other part may join
+	turn: CFrame, -- the rotation it was made for
+	users: number, -- parts showing it, and parts still loading that will
+	masks: Masks,
+	image: EditableImage?,
+	making: boolean, -- a user is creating the image now
+	paintedFor: Vector3?, -- the sun direction in the image now, as its parts see it
+}
+
 type Entry = {
 	part: MeshPart,
-	masks: Masks,
-	image: EditableImage,
-	pixels: buffer,
-	paintedFor: Vector3?, -- the sun direction in the image now, as the part sees it
+	group: Group,
+	left: boolean, -- has been given its own image, or tried to; happens only once
 	surface: SurfaceAppearance,
 	original: SurfaceAppearance?, -- put back when the part stops glowing
 	tint: Color3,
 	strength: number,
 	shown: number,
+	shownTint: Color3?, -- on the surface now
 	updated: number,
 	blockedBy: RaycastParams,
 }
@@ -2075,8 +2096,11 @@ type Entry = {
 local entries: { Entry } = {}
 local entryOf: { [Instance]: Entry } = {}
 local loading: { [Instance]: boolean } = {}
+local groups: { [string]: Group } = {}
+local idle: { Group } = {} -- groups with no parts left, oldest first
 local allMasks: { [string]: Masks } = {}
 local pictures: { [string]: EditableImage } = {}
+local scratch: { [number]: buffer } = {} -- pixels per mask -> where paint mixes it before copying it out
 local warned: { [string]: boolean } = {}
 local nextEntry: number = 1
 
@@ -2152,9 +2176,89 @@ local function loadMasks(name: string): Masks?
 	return result
 end
 
--- Mixes the masks baked nearest to the sun into the part's image
-local function paint(entry: Entry, sun: Vector3): ()
-	local masks: Masks = entry.masks
+-- Finds the group for a part, or starts one. Nothing here waits, so parts loading
+-- at the same time can't start the same group twice. Each join needs one release.
+local function join(name: string, masks: Masks, part: MeshPart): Group
+	local turn: CFrame = part.CFrame.Rotation
+	local x: Vector3, y: Vector3 = turn.XVector * TURN_STEPS, turn.YVector * TURN_STEPS
+	local key: string = string.format(
+		"%s %d %d %d %d %d %d",
+		name,
+		math.round(x.X),
+		math.round(x.Y),
+		math.round(x.Z),
+		math.round(y.X),
+		math.round(y.Y),
+		math.round(y.Z)
+	)
+	local group: Group = groups[key]
+		or { key = key, turn = turn, users = 0, masks = masks, image = nil, making = false, paintedFor = nil }
+	groups[key] = group
+	local at: number? = table.find(idle, group)
+	if at then
+		table.remove(idle, at)
+	end
+	group.users += 1
+	return group
+end
+
+-- Stops other parts joining, so the image can follow the one part that has it
+local function close(group: Group): ()
+	if group.key then
+		groups[group.key] = nil
+		group.key = nil
+	end
+end
+
+local function discard(group: Group): ()
+	close(group)
+	if group.image then
+		group.image:Destroy()
+		group.image = nil
+	end
+end
+
+local function release(group: Group): ()
+	group.users -= 1
+	if group.users > 0 then
+		return
+	elseif group.key and group.image then
+		table.insert(idle, group)
+		if #idle > MOST_IDLE then
+			discard(table.remove(idle, 1) :: Group)
+		end
+	else
+		discard(group)
+	end
+end
+
+-- The first user makes the image and the rest wait. If that fails, the next one tries.
+local function imageFor(group: Group): EditableImage
+	while group.making do
+		task.wait()
+	end
+	if group.image then
+		return group.image
+	end
+	group.making = true
+	local size: Vector2 = Vector2.new(group.masks.size, group.masks.size)
+	local ok: boolean, result: any = pcall(function(): EditableImage?
+		return AssetService:CreateEditableImage({ Size = size })
+	end)
+	group.making = false -- even after an error, or the rest would wait for ever
+	assert(ok, result)
+	assert(result, "this device has no memory left for editable images")
+	group.image = result
+	return result
+end
+
+-- Mixes the masks baked nearest to the sun into the group's image
+local function paint(group: Group, sun: Vector3): ()
+	local image: EditableImage? = group.image
+	if not image then
+		return
+	end
+	local masks: Masks = group.masks
 	local chosen: { Choice } = {}
 	local size: number = masks.size * masks.size
 	local total: number = 0
@@ -2180,7 +2284,9 @@ local function paint(entry: Entry, sun: Vector3): ()
 		starts[i] = if one then one.start else 0
 		weights[i] = if one then one.weight / total else 0
 	end
-	local values: buffer, pixels: buffer = masks.values, entry.pixels
+	local values: buffer = masks.values
+	local pixels: buffer = scratch[size] or buffer.create(size * 4)
+	scratch[size] = pixels
 	local a: number, b: number, c: number, d: number, e: number, f: number = table.unpack(starts)
 	local wa: number, wb: number, wc: number, wd: number, we: number, wf: number = table.unpack(weights)
 	for i = 0, size - 1 do
@@ -2192,8 +2298,8 @@ local function paint(entry: Entry, sun: Vector3): ()
 			+ buffer.readu8(values, f + i) * wf
 		buffer.writeu32(pixels, i * 4, (value + 0.5) // 1 * 0x010101 + 0xFF000000)
 	end
-	entry.image:WritePixelsBuffer(Vector2.zero, entry.image.Size, pixels)
-	entry.paintedFor = sun
+	image:WritePixelsBuffer(Vector2.zero, image.Size, pixels)
+	group.paintedFor = sun
 end
 
 -- Surfaces made by scripts only take images, so existing textures are loaded as
@@ -2269,7 +2375,7 @@ local function remove(part: Instance): ()
 		entries[#entries] = nil
 	end
 	entry.surface:Destroy()
-	entry.image:Destroy()
+	release(entry.group)
 	if entry.original and part.Parent then
 		entry.original.Parent = part
 	end
@@ -2292,16 +2398,16 @@ local function add(part: Instance): ()
 		return
 	end
 	loading[part] = true
+	local joined: Group? = nil
 	local ok: boolean, problem: unknown = pcall(function(): ()
 		local masks: Masks? = loadMasks(name)
 		assert(masks, "its masks are missing; run BakeTranslucency again")
-		local size: Vector2 = Vector2.new(masks.size, masks.size)
-		local image: EditableImage? = AssetService:CreateEditableImage({ Size = size })
-		assert(image, "this device has no memory left for editable images")
+		local group: Group = join(name, masks, part)
+		joined = group
+		local image: EditableImage = imageFor(group)
 		local original: SurfaceAppearance? = part:FindFirstChildOfClass("SurfaceAppearance")
 		local surface: SurfaceAppearance = makeSurface(part, original, image)
-		if not part:IsDescendantOf(Workspace) or isOff() then
-			image:Destroy()
+		if not part:IsDescendantOf(Workspace) or not CollectionService:HasTag(part, TAG) or isOff() then
 			surface:Destroy() -- it left, or the effect was switched off, while loading
 			return
 		end
@@ -2315,15 +2421,14 @@ local function add(part: Instance): ()
 		local strength: unknown = part:GetAttribute("LightStrength")
 		local entry: Entry = {
 			part = part,
-			masks = masks,
-			image = image,
-			pixels = buffer.create(masks.size * masks.size * 4),
-			paintedFor = nil,
+			group = group,
+			left = false,
 			surface = surface,
 			original = original,
 			tint = tintFor(part),
 			strength = if type(strength) == "number" then math.max(strength, 0) else 1,
 			shown = 0,
+			shownTint = nil,
 			updated = os.clock(),
 			blockedBy = ignore,
 		}
@@ -2331,9 +2436,51 @@ local function add(part: Instance): ()
 		table.insert(entries, entry)
 	end)
 	loading[part] = nil
+	if joined and not entryOf[part] then
+		release(joined) -- it failed or wasn't needed; otherwise remove() does this later
+	end
 	if not ok then
 		warnOnce(`{part.Name} won't glow: {problem}`)
 	end
+end
+
+-- Gives a part that turned away from its group its own image. Running games can't
+-- change the image on a surface, so this makes a new surface, and swaps it in only
+-- once it is painted. Until then, or if it fails, the part keeps the old one.
+local function leave(entry: Entry, sun: Vector3): ()
+	entry.left = true
+	local old: Group = entry.group
+	local own: Group =
+		{ key = nil, turn = old.turn, users = 1, masks = old.masks, image = nil, making = false, paintedFor = nil }
+	local ok: boolean, problem: unknown = pcall(function(): ()
+		local image: EditableImage = imageFor(own)
+		paint(own, sun)
+		local surface: SurfaceAppearance = makeSurface(entry.part, entry.original, image)
+		if entryOf[entry.part] ~= entry then
+			surface:Destroy() -- removed while this was loading, and remove() has tidied up the rest
+			return
+		end
+		surface.Color = entry.surface.Color
+		surface.EmissiveStrength = entry.surface.EmissiveStrength
+		surface.EmissiveTint = entry.surface.EmissiveTint
+		surface.Parent = entry.part
+		entry.surface:Destroy()
+		entry.surface = surface
+		entry.group = own
+		release(old)
+	end)
+	if entry.group ~= own then
+		release(own)
+	end
+	if not ok then
+		warnOnce(`{entry.part.Name} can't have its own glow image: {problem}`)
+	end
+end
+
+local function hasTurned(part: MeshPart, group: Group): boolean
+	local a: CFrame, b: CFrame = part.CFrame, group.turn
+	local sum: number = a.XVector:Dot(b.XVector) + a.YVector:Dot(b.YVector) + a.ZVector:Dot(b.ZVector)
+	return (sum - 1) / 2 < LEAVE_ANGLE -- the cosine of the angle between two rotations
 end
 
 -- How much sunlight reaches a point: 0 is blocked, 1 is clear
@@ -2348,7 +2495,7 @@ local function sunlightAt(point: Vector3, toSun: Vector3, blockedBy: RaycastPara
 		local thing: Instance = hit.Instance
 		local other: Entry? = entryOf[thing]
 		if other then
-			light *= other.masks.through -- leaves in front of leaves still let some light by
+			light *= other.group.masks.through -- leaves in front of leaves still let some light by
 		elseif thing:IsA("BasePart") and thing.CastShadow and thing.Transparency < 0.5 then
 			return 0
 		end
@@ -2391,11 +2538,14 @@ local function step(): ()
 	local toLight: Vector3 = if isDay then toSun else Lighting:GetMoonDirection()
 	local height: number = math.clamp(toLight.Y / 0.15, 0, 1) -- fades out at the horizon
 	local power: number = height * math.clamp(Lighting.Brightness / 3, 0, 2) * (if isDay then 1 else MOONLIGHT)
-	local colour: Color3 = if isDay then SUNSET:Lerp(SUN_COLOUR, math.clamp(toLight.Y / 0.4, 0, 1)) else MOON_COLOUR
+	local noon: number = math.round(math.clamp(toLight.Y / 0.4, 0, 1) * GLOW_STEPS) / GLOW_STEPS
+	local colour: Color3 = if isDay then SUNSET:Lerp(SUN_COLOUR, noon) else MOON_COLOUR
 	local camera: Camera? = Workspace.CurrentCamera
 	local eye: Vector3 = if camera then camera.CFrame.Position else Vector3.zero
 	local now: number = os.clock()
-	local stalest: Entry? = nil
+	local leaver: Entry? = nil
+	local leaverSun: Vector3 = Vector3.zero
+	local stalest: Group? = nil
 	local stalestSun: Vector3 = Vector3.zero
 	local stalestMatch: number = REPAINT_ANGLE
 
@@ -2405,6 +2555,7 @@ local function step(): ()
 		end
 		local entry: Entry = entries[nextEntry]
 		nextEntry += 1
+		local group: Group = entry.group
 		local goal: number = 0
 		if power > 0 then
 			-- 1 when looking straight at the sun through the part, 0 with it behind you
@@ -2415,24 +2566,42 @@ local function step(): ()
 		end
 		if goal > 0.01 then
 			local sun: Vector3 = entry.part.CFrame:VectorToObjectSpace(toLight)
-			local match: number = if entry.paintedFor then entry.paintedFor:Dot(sun) else -2
+			local aim: Vector3 = sun -- what the group should be painted for
+			local turned: boolean = group.key ~= nil and hasTurned(entry.part, group)
+			if group.users > 1 then
+				aim = group.turn:VectorToObjectSpace(toLight)
+				if turned and not entry.left and not leaver then
+					leaver, leaverSun = entry, sun
+				end
+			elseif turned then
+				close(group) -- nobody else uses the image, so it can simply follow this part
+			end
+			-- A part that is leaving must not make the group repaint for it
+			local match: number = if group.paintedFor then group.paintedFor:Dot(if turned then aim else sun) else -2
 			if match < stalestMatch then
-				stalest, stalestSun, stalestMatch = entry, sun, match
+				stalest, stalestSun, stalestMatch = group, aim, match
 			end
 		end
-		if not entry.paintedFor then
+		if not group.paintedFor then
 			goal = 0 -- stays dark until its first image is ready
 		end
 		entry.shown += (goal - entry.shown) * (1 - math.exp(-(now - entry.updated) * FADE_SPEED))
 		entry.updated = now
-		if math.abs(entry.surface.EmissiveStrength - entry.shown) > 0.004 then
-			entry.surface.EmissiveStrength = entry.shown
-			entry.surface.EmissiveTint =
-				Color3.new(entry.tint.R * colour.R, entry.tint.G * colour.G, entry.tint.B * colour.B)
+		local strength: number = math.round(entry.shown * GLOW_STEPS) / GLOW_STEPS
+		if entry.surface.EmissiveStrength ~= strength then
+			entry.surface.EmissiveStrength = strength
+		end
+		local tint: Color3 = Color3.new(entry.tint.R * colour.R, entry.tint.G * colour.G, entry.tint.B * colour.B)
+		if strength > 0 and entry.shownTint ~= tint then
+			entry.surface.EmissiveTint = tint
+			entry.shownTint = tint
 		end
 	end
-	if stalest then
-		paint(stalest, stalestSun) -- Roblox shows one changed image per frame, so there's no use doing more
+	-- Roblox shows one changed image per frame, so there's no use painting more
+	if leaver then
+		task.spawn(leave, leaver, leaverSun)
+	elseif stalest then
+		paint(stalest, stalestSun)
 	end
 end
 
@@ -2449,6 +2618,12 @@ local function switch(): ()
 	if isOff() then
 		while #entries > 0 do
 			remove(entries[#entries].part)
+		end
+		if script:GetAttribute(STOP_NAME) == true then -- it won't be back
+			for _, group: Group in idle do
+				discard(group)
+			end
+			table.clear(idle)
 		end
 	else
 		addAll()
@@ -2579,6 +2754,25 @@ local function build(): ()
 	BounceLight.startTranslucency()
 	local run = BounceLight.start({ Map = scenery :: Instance, Spacing = 20 })
 	ReplicatedStorage:SetAttribute("BounceLights", run.Stats.Lights)
+
+	-- A second set for comparing ranges. 144 studs is 6 x 24, so these lights are
+	-- exactly 24 apart; at 20 apart, the longest range allowed changes nothing.
+	local first: { [Instance]: boolean } = {}
+	for _, holder: Instance in Workspace.Terrain:GetChildren() do
+		first[holder] = true
+	end
+	local wide = BounceLight.start({
+		Map = scenery :: Instance,
+		Low = Vector3.new(-72, 0, -72),
+		High = Vector3.new(72, 0, 72),
+		Spacing = 24,
+	})
+	for _, holder: Instance in Workspace.Terrain:GetChildren() do
+		if not first[holder] then
+			holder:SetAttribute("Wide", true)
+		end
+	end
+	ReplicatedStorage:SetAttribute("WideLights", wide.Stats.Lights)
 end
 
 local ok: boolean, problem: unknown = pcall(build)
@@ -2610,7 +2804,16 @@ local Stats = game:GetService("Stats")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 
-type Phase = { name: string, objects: number, glow: boolean, bounce: boolean, sunMoves: boolean }
+type Phase = {
+	name: string,
+	objects: number,
+	glow: boolean,
+	bounce: boolean,
+	sunMoves: boolean,
+	range: number?, -- uses the second set of lights, at this range
+	turned: boolean?, -- every object faces a different way
+}
+type Lamp = { range: number, brightness: number }
 type Result = { frames: { number }, gpu: { number }, draws: number, memory: number }
 
 local PHASES: { Phase } = {
@@ -2620,16 +2823,25 @@ local PHASES: { Phase } = {
 	{ name = "Bounced light", objects = 100, glow = false, bounce = true, sunMoves = false },
 	{ name = "25, all off", objects = 25, glow = false, bounce = false, sunMoves = false },
 	{ name = "25 glowing", objects = 25, glow = true, bounce = false, sunMoves = false },
+	{ name = "100 turned", objects = 100, glow = true, bounce = false, sunMoves = false, turned = true },
+	{ name = "Range 60", objects = 100, glow = false, bounce = true, sunMoves = false, range = 60 },
+	{ name = "Range 57", objects = 100, glow = false, bounce = true, sunMoves = false, range = 57 },
+	{ name = "Range 54", objects = 100, glow = false, bounce = true, sunMoves = false, range = 54 },
 }
 local ROUNDS: number = 2
 local SETTLE: number = 3.5 -- seconds before measuring, so new images can load
 local MEASURE: number = 4
 local CLOCK: number = 16.4
+local PITCH: number = 24 -- studs between the second set of lights
 local VIEW: CFrame = CFrame.lookAt(Vector3.new(50, 12, 0), Vector3.new(0, 1, 0))
 
 local player: Player = Players.LocalPlayer :: Player
 local glowOn: boolean, bounceOn: boolean, testing: boolean = true, false, false
+local wideRange: number? = nil
+local turnedNow: boolean = false
 local objects: { Instance } = {}
+local straight: { CFrame } = {}
+local lamps: { [Instance]: Lamp } = {} -- the second set, as the server made it
 
 -- ---------- switches ----------
 local function setGlow(on: boolean): ()
@@ -2637,13 +2849,47 @@ local function setGlow(on: boolean): ()
 	player:SetAttribute("TranslucencyOff", if on then nil else true)
 end
 
-local function setBounce(on: boolean): ()
-	bounceOn = on
+-- How BounceLight dims lights that overlap more; the same formula as start()
+local function scaleFor(range: number): number
+	return 1 / (1 + 0.79 * math.max(range / PITCH - 1.05, 0))
+end
+
+local function setLight(light: PointLight): ()
+	local holder: Instance? = light.Parent
+	local isWide: boolean = holder ~= nil and holder:GetAttribute("Wide") == true
+	light.Enabled = bounceOn and isWide == (wideRange ~= nil)
+	local lamp: Lamp? = lamps[light]
+	if lamp and wideRange then
+		light.Range = wideRange
+		light.Brightness = math.min(lamp.brightness * scaleFor(wideRange) / scaleFor(lamp.range), 0.8)
+	end
+end
+
+local function setBounce(on: boolean, range: number?): ()
+	bounceOn, wideRange = on, range
 	for _, holder: Instance in Workspace.Terrain:GetChildren() do
 		local light: PointLight? = holder:FindFirstChildOfClass("PointLight")
 		if light then
-			light.Enabled = on
+			setLight(light)
 		end
+	end
+end
+
+-- Turns every object a different way, 3.6 degrees apart or more, so that no two
+-- see the sun from the same side
+local function setTurned(turned: boolean): ()
+	if turned == turnedNow then
+		return
+	end
+	turnedNow = turned
+	setGlow(false)
+	task.wait(0.1) -- the glow has to be off before they move, or it is rebuilt one by one
+	for i, object: Instance in objects do
+		local frame: CFrame = straight[i]
+		if turned then
+			frame = CFrame.new(frame.Position) * CFrame.Angles(0, math.rad(i * 37 % 100 * 3.6), 0) * frame.Rotation
+		end
+		(object :: BasePart).CFrame = frame
 	end
 end
 
@@ -2757,9 +3003,10 @@ local function middle(values: { number }, share: number): number
 end
 
 local function measure(phase: Phase, result: Result): ()
+	setTurned(phase.turned == true)
 	showObjects(phase.objects)
 	setGlow(phase.glow)
-	setBounce(phase.bounce)
+	setBounce(phase.bounce, phase.range)
 	Lighting.ClockTime = CLOCK
 	task.wait(SETTLE)
 	local began: number = os.clock()
@@ -2824,6 +3071,7 @@ local function runTest(): ()
 			measure(PHASES[i], results[i])
 		end
 	end
+	setTurned(false)
 	showObjects(100)
 	Lighting.ClockTime = CLOCK
 	setGlow(true)
@@ -2831,30 +3079,36 @@ local function runTest(): ()
 	RunService:UnbindFromRenderStep("PhoneTestView")
 	camera.CameraType = Enum.CameraType.Custom
 
-	local lines: { string } = { describeDevice(), "", "                  FPS  slow   GPU draws   MB" }
+	local lines: { string } = { describeDevice(), "                 FPS  slow   GPU GPU95 draws   MB" }
 	for i, result: Result in results do
 		local sum: number = 0
 		for _, frame: number in result.frames do
 			sum += frame
 		end
 		local fps: number = #result.frames / math.max(sum, 1) * 1000
-		local gpu: string = if #result.gpu > 0 then string.format("%.1f", middle(result.gpu, 0.5)) else "-"
+		local function gpu(share: number): string
+			return if #result.gpu > 0 then string.format("%.2f", middle(result.gpu, share)) else "-"
+		end
 		table.insert(
 			lines,
 			string.format(
-				"%-16s %4.0f %5.1f %5s %5d %4d",
+				"%-15s %4.0f %5.1f %5s %5s %5d %4d",
 				PHASES[i].name,
 				fps,
 				middle(result.frames, 0.99),
-				gpu,
+				gpu(0.5),
+				gpu(0.95),
 				result.draws,
 				result.memory
 			)
 		)
 	end
-	table.insert(lines, "")
-	table.insert(lines, "slow and GPU are milliseconds a frame")
-	table.insert(lines, `Bounced lights: {ReplicatedStorage:GetAttribute("BounceLights") or "none"}`)
+	table.insert(lines, "slow, GPU and GPU95 are milliseconds a frame")
+	table.insert(
+		lines,
+		`Bounced lights: {ReplicatedStorage:GetAttribute("BounceLights") or "none"}, `
+			.. `and {ReplicatedStorage:GetAttribute("WideLights") or "none"} in the range tests`
+	)
 	report.Text = table.concat(lines, "\n")
 	report.Visible = true
 	status.Text = "Finished. Please send a screenshot of this."
@@ -2878,6 +3132,13 @@ else
 	local folder: Instance = Workspace:WaitForChild("Objects")
 	for i = 1, 100 do
 		objects[i] = folder:WaitForChild("Object" .. i)
+		straight[i] = (objects[i] :: BasePart).CFrame
+	end
+	for _, holder: Instance in Workspace.Terrain:GetChildren() do
+		local light: PointLight? = holder:FindFirstChildOfClass("PointLight")
+		if light and holder:GetAttribute("Wide") then
+			lamps[light] = { range = light.Range, brightness = light.Brightness }
+		end
 	end
 	Lighting.ClockTime = CLOCK
 	setGlow(true)
@@ -2885,7 +3146,7 @@ else
 	-- Lights that arrive late start in whatever state the button shows
 	Workspace.Terrain.DescendantAdded:Connect(function(item: Instance): ()
 		if item:IsA("PointLight") then
-			item.Enabled = bounceOn
+			setLight(item)
 		end
 	end)
 	startButton.Activated:Connect(runTest)
@@ -2897,7 +3158,7 @@ else
 		setBounce(not bounceOn)
 		refresh()
 	end)
-	status.Text = "Tap Start test, then leave the phone alone for about a minute and a half."
+	status.Text = "Tap Start test, then leave the phone alone for about two and a half minutes."
 	refresh()
 end
 ]]></ProtectedString></Properties></Item>
