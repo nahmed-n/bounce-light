@@ -323,17 +323,25 @@ function BounceLight.start(options: Options?): Run
 	local high: Vector3 = chosen.High or geometry.high
 	local area: number = (high.X - low.X) * (high.Z - low.Z)
 	local wanted: number = chosen.Spacing or 24
-	local spacing: number = math.max(wanted, math.sqrt(area / math.max(chosen.MaxLights or 200, 1)))
+	local most: number = math.max(math.floor(chosen.MaxLights or 200), 1)
+	local spacing: number = math.max(wanted, math.sqrt(area / most))
 	local height: number = chosen.Height or math.min(spacing * 0.7, 16)
 	local places: { Place } = findPlaces(world.scene, geometry, low, high, spacing, height, rest)
 	for _ = 1, 4 do -- a building with many floors can go over the limit
-		local over: number = #places / math.max(chosen.MaxLights or 200, 1)
-		if over <= 1 then
-			break
+		local over: number = #places / most
+		if over <= 1 or math.max(high.X - low.X, high.Z - low.Z) < spacing * 2 then
+			break -- few enough, or down to one spot that wider spacing can't thin out
 		end
 		spacing *= math.sqrt(over) * 1.02
 		height = chosen.Height or math.min(spacing * 0.7, 16)
 		places = findPlaces(world.scene, geometry, low, high, spacing, height, rest)
+	end
+	if #places > most then
+		local kept: { Place } = {}
+		for i = 1, most do -- spread over the spots and floors
+			kept[i] = places[math.ceil((i - 0.5) * #places / most)]
+		end
+		places = kept
 	end
 	if spacing > MAX_RANGE then
 		warn(string.format("[BounceLight] Lights are %.0f studs apart, too far to blend; light a smaller area or raise MaxLights", spacing))
