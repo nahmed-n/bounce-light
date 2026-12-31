@@ -971,7 +971,7 @@ local Bvh = {}
 -- prepare every triangle, begin, buildSome until nothing is waiting, then pack.
 -- corners holds three points per triangle; centres is working space, one per
 -- triangle; order ends up as tree order -> input triangle.
--- C++: bvh.h:63
+-- C++: bvh.h:73
 function Bvh.prepare(corners: buffer, centres: buffer, order: buffer, from: number, to: number): ()
 	for i = from, to - 1 do
 		buffer.writei32(order, i * 4, i)
@@ -986,41 +986,62 @@ function Bvh.prepare(corners: buffer, centres: buffer, order: buffer, from: numb
 	end
 end
 
--- C++: bvh.h:70
-function Bvh.begin(jobs: buffer, triangleCount: number): (number, number)
+-- C++: bvh.h:80
+function Bvh.begin(jobs: buffer, pause: buffer, triangleCount: number): (number, number)
+	buffer.writei32(pause, 0, 0)
 	buffer.writei32(jobs, 0, 0)
 	buffer.writei32(jobs, 4, 0)
 	buffer.writei32(jobs, 8, triangleCount)
 	return 1, 1
 end
 
--- Works until about this many triangles have been handled. nodes needs room for
--- two per triangle, and jobs for 128.
--- C++: bvh.h:77
+-- Visits at most this many triangles, stopping partway through a job if it has
+-- to. Each job visits its triangles twice: to measure them, then to split them.
+-- nodes needs room for two per triangle, jobs for 128, and pause for one.
+-- C++: bvh.h:89
 function Bvh.buildSome(
 	corners: buffer,
 	centres: buffer,
 	order: buffer,
 	nodes: buffer,
 	jobs: buffer,
+	pause: buffer,
 	waiting: number,
 	nodeCount: number,
 	budget: number
 ): (number, number)
-	local handled: number = 0
-	while waiting > 0 and handled < budget do
+	local scanned: number = buffer.readi32(pause, 0)
+	local left: number = buffer.readi32(pause, 4)
+	local right: number = buffer.readi32(pause, 8)
+	local low: vector = vector.create(buffer.readf32(pause, 12), buffer.readf32(pause, 16), buffer.readf32(pause, 20))
+	local high: vector = vector.create(buffer.readf32(pause, 24), buffer.readf32(pause, 28), buffer.readf32(pause, 32))
+	local centreLow: vector = vector.create(
+		buffer.readf32(pause, 36),
+		buffer.readf32(pause, 40),
+		buffer.readf32(pause, 44)
+	)
+	local centreHigh: vector = vector.create(
+		buffer.readf32(pause, 48),
+		buffer.readf32(pause, 52),
+		buffer.readf32(pause, 56)
+	)
+	while waiting > 0 and budget > 0 do
 		waiting = waiting - 1
 		local at: number = waiting * 12
 		local job_node: number = buffer.readi32(jobs, at)
 		local job_first: number = buffer.readi32(jobs, at + 4)
 		local job_count: number = buffer.readi32(jobs, at + 8)
-		handled = handled + job_count
-		local end_: number = job_first + job_count
-		local low: vector = vector.create(math.huge, math.huge, math.huge)
-		local high: vector = vector.create(-math.huge, -math.huge, -math.huge)
-		local centreLow: vector = low
-		local centreHigh: vector = high
-		for i = job_first, end_ - 1 do
+		if scanned == 0 then
+			left = job_first
+			right = job_first + job_count - 1
+			low = vector.create(math.huge, math.huge, math.huge)
+			high = vector.create(-math.huge, -math.huge, -math.huge)
+			centreLow = low
+			centreHigh = high
+		end
+		local from: number = job_first + scanned
+		local visits: number = if job_count - scanned < budget then job_count - scanned else budget
+		for i = from, from + visits - 1 do
 			local triangle: number = buffer.readi32(order, i * 4)
 			local at_2: number = triangle * 3 * 12
 			local a: vector = vector.create(
@@ -1051,6 +1072,12 @@ function Bvh.buildSome(
 			centreLow = vector.min(centreLow, centre)
 			centreHigh = vector.max(centreHigh, centre)
 		end
+		scanned = scanned + visits
+		budget = budget - visits
+		if scanned < job_count then
+			waiting = waiting + 1
+			break
+		end
 		if job_count <= LEAF_SIZE then
 			local at_6: number = job_node * 32
 			buffer.writef32(nodes, at_6, low.x)
@@ -1061,6 +1088,7 @@ function Bvh.buildSome(
 			buffer.writef32(nodes, at_6 + 20, high.z)
 			buffer.writei32(nodes, at_6 + 24, job_first)
 			buffer.writei32(nodes, at_6 + 28, job_count)
+			scanned = 0
 			continue
 		end
 		local size: vector = centreHigh - centreLow
@@ -1072,9 +1100,9 @@ function Bvh.buildSome(
 			axis = 2
 		end
 		local middle: number = ((if axis == 0 then centreLow.x else if axis == 1 then centreLow.y else centreLow.z) + (if axis == 0 then centreHigh.x else if axis == 1 then centreHigh.y else centreHigh.z)) * 0.5
-		local left: number = job_first
-		local right: number = end_ - 1
-		while left <= right do
+		local unsorted: number = right - left + 1
+		local moves: number = if unsorted < budget then unsorted else budget
+		for i = 0, moves - 1 do
 			local triangle: number = buffer.readi32(order, left * 4)
 			local at_7: number = triangle * 12
 			local v: vector = vector.create(
@@ -1089,6 +1117,11 @@ function Bvh.buildSome(
 				buffer.writei32(order, right * 4, triangle)
 				right = right - 1
 			end
+		end
+		budget = budget - moves
+		if moves < unsorted then
+			waiting = waiting + 1
+			break
 		end
 		local leftCount: number = left - job_first
 		if leftCount == 0 or leftCount == job_count then
@@ -1116,12 +1149,28 @@ function Bvh.buildSome(
 		buffer.writei32(jobs, at_10 + 8, leftCount)
 		waiting = waiting + 2
 		nodeCount = nodeCount + 2
+		scanned = 0
 	end
+	buffer.writei32(pause, 0, scanned)
+	buffer.writei32(pause, 4, left)
+	buffer.writei32(pause, 8, right)
+	buffer.writef32(pause, 12, low.x)
+	buffer.writef32(pause, 16, low.y)
+	buffer.writef32(pause, 20, low.z)
+	buffer.writef32(pause, 24, high.x)
+	buffer.writef32(pause, 28, high.y)
+	buffer.writef32(pause, 32, high.z)
+	buffer.writef32(pause, 36, centreLow.x)
+	buffer.writef32(pause, 40, centreLow.y)
+	buffer.writef32(pause, 44, centreLow.z)
+	buffer.writef32(pause, 48, centreHigh.x)
+	buffer.writef32(pause, 52, centreHigh.y)
+	buffer.writef32(pause, 56, centreHigh.z)
 	return waiting, nodeCount
 end
 
 -- Copies the triangles into tree order, ready for tracing
--- C++: bvh.h:136
+-- C++: bvh.h:172
 function Bvh.pack(corners: buffer, order: buffer, triangles: buffer, start: number, end_: number): ()
 	for i = start, end_ - 1 do
 		local from: number = buffer.readi32(order, i * 4) * 3
@@ -1152,7 +1201,7 @@ local trace_stack: buffer = buffer.create(512) -- reused by every call; nothing 
 
 -- Follows one ray to the nearest triangle, either side. With anyHit it stops at
 -- the first thing in the way, which is all a shadow needs. The tree can't be empty.
--- C++: bvh.h:146
+-- C++: bvh.h:182
 function Bvh.trace(
 	nodes: buffer,
 	triangles: buffer,
@@ -1307,7 +1356,7 @@ local thickness_stack: buffer = buffer.create(512) -- reused by every call; noth
 -- Starting inside a closed mesh, exits is 1. Anything else means the ray clipped
 -- an edge or left through a hole, so don't use the distance. A ray that loses a
 -- way in and a way out still gives 1, so check that meshes are closed beforehand.
--- C++: bvh.h:218
+-- C++: bvh.h:254
 function Bvh.thickness(nodes: buffer, triangles: buffer, origin: vector, direction: vector): (number, number)
 	local inverseDir: vector = vector.create(
 		1 / (if math.abs(direction.x) < TINY then TINY else direction.x),
@@ -1400,7 +1449,7 @@ function Bvh.thickness(nodes: buffer, triangles: buffer, origin: vector, directi
 end
 
 -- The direction a triangle faces, with length 1
--- C++: bvh.h:264
+-- C++: bvh.h:300
 function Bvh.normal(triangles: buffer, triangle: number): vector
 	local at: number = triangle * 36 + 12
 	local at_2: number = triangle * 36 + 24
@@ -1810,7 +1859,8 @@ local NODE_BYTES: number = 32
 local TRIANGLE_BYTES: number = 36
 local JOB_BYTES: number = 12
 local JOBS: number = 128
-local STEP: number = 4000 -- triangles handled between rests
+local PAUSE_BYTES: number = 60
+local STEP: number = 4000 -- triangles visited between rests
 
 local RayTracer = {}
 
@@ -1826,9 +1876,10 @@ function RayTracer.build(corners: buffer, triangleCount: number, rest: () -> ())
 		Bvh.prepare(corners, centres, order, from, math.min(from + STEP, triangleCount))
 		rest()
 	end
-	local waiting: number, nodeCount: number = Bvh.begin(jobs, triangleCount)
+	local pause: buffer = buffer.create(PAUSE_BYTES)
+	local waiting: number, nodeCount: number = Bvh.begin(jobs, pause, triangleCount)
 	while waiting > 0 do
-		waiting, nodeCount = Bvh.buildSome(corners, centres, order, nodes, jobs, waiting, nodeCount, STEP)
+		waiting, nodeCount = Bvh.buildSome(corners, centres, order, nodes, jobs, pause, waiting, nodeCount, STEP)
 		rest()
 	end
 	local triangles: buffer = buffer.create(room * TRIANGLE_BYTES)
