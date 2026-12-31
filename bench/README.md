@@ -1,0 +1,67 @@
+# Benchmark
+
+Compares three light ranges on the same scene, to see whether a shorter range saves graphics time. The scene is 901 plain blocks at night with about 90 lights, the size described in [PERFORMANCE.md](../docs/PERFORMANCE.md). The original scene was never saved, so **don't compare these numbers with the old ones**.
+
+**Not run in Studio yet.** Only the summary script has been tested, on made-up data.
+
+| File | What it is |
+|---|---|
+| `Scene.luau` | ModuleScript that builds the street and the lights |
+| `RunRange.client.luau` | LocalScript that measures |
+| `summarise.py` | Turns the printed lines into a comparison |
+
+## Running it
+
+1. Open an empty place in Studio and delete the `Baseplate` and `SpawnLocation`.
+2. Put the `BounceLight` package in `ServerScriptService`.
+3. Add `Scene.luau` to `ServerStorage` as a **ModuleScript** named `Scene`.
+4. Add `RunRange.client.luau` to `StarterPlayer > StarterPlayerScripts` as a **LocalScript**.
+5. Add this **Script** to `ServerScriptService`:
+
+   ```lua
+   local ReplicatedStorage = game:GetService("ReplicatedStorage")
+   local Scene = require(game.ServerStorage.Scene)
+   Scene.build()
+   Scene.light(require(game.ServerScriptService.BounceLight))
+   ReplicatedStorage:SetAttribute("BenchRanges", "60,57,54")
+   ReplicatedStorage:SetAttribute("BenchMode", "compensated")
+   ReplicatedStorage:SetAttribute("BenchGo", 1)
+   ```
+
+6. Set the graphics quality by hand to its highest level, press **Play**, and leave the window in front and the same size.
+7. Wait for `BLB end` in the Output window, about four and a half minutes at 60 FPS.
+8. Copy the output into a text file and run `python bench/summarise.py log.txt`. It ignores other lines, and a log can hold several runs.
+
+## Settings
+
+These are attributes on `ReplicatedStorage`. To run again without restarting, change them on the server or the client, then give `BenchGo` a new number.
+
+| Attribute | Meaning |
+|---|---|
+| `BenchRanges` | Three ranges, called A, B and C. A is the one the others are compared with |
+| `BenchMode` | `compensated` makes shorter ranges brighter, as BounceLight does. `unchanged` leaves brightness alone |
+| `BenchRounds` | 6 if left out. Use a multiple of 6 to keep the order balanced |
+| `BenchFrames` | Frames measured per setting: 300 if left out, at least 200 |
+
+**Check for noise first.** Set `BenchRanges` to `60,60,60`. Any difference is then noise, and the script checks that it is 0.04 ms or less. If it isn't, try once more with 12 rounds and 600 frames.
+
+## What it does
+
+- The lights are exactly 24 studs apart, and are never restarted. Only their `Range` changes, and `Brightness` when compensating.
+- The clock stands still, there is no character, and the two cameras are fixed.
+- Each round measures all three ranges in both views. Six rounds use all six orders, so each range comes first, second and third twice.
+- The first 2 seconds after each change are thrown away.
+- Each comparison is made within a round, then averaged, so slow warming cancels out.
+- The result isn't judged if something else changed the lights, or if any lines are missing.
+
+## How small a difference it can see
+
+`python bench/summarise.py --selftest` hides a 0.10 ms difference in 200 made-up runs. How often it is found to within 0.02 ms depends on how much each setting is off by chance:
+
+| Chance offset per setting | Found to within 0.02 ms |
+|---|---|
+| 0 to 0.01 ms | At least 199 of 200 |
+| 0.02 ms | 176 of 200 |
+| 0.04 ms | 116 of 200 |
+
+The "standard error" in the summary shows how steady a real run was. The speed checks say nothing about looks, so compare screenshots too.

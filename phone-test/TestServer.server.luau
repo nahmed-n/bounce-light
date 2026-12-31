@@ -117,6 +117,25 @@ local function build(): ()
 	BounceLight.startTranslucency()
 	local run = BounceLight.start({ Map = scenery :: Instance, Spacing = 20 })
 	ReplicatedStorage:SetAttribute("BounceLights", run.Stats.Lights)
+
+	-- A second set for comparing ranges. 144 studs is 6 x 24, so these lights are
+	-- exactly 24 apart; at 20 apart, the longest range allowed changes nothing.
+	local first: { [Instance]: boolean } = {}
+	for _, holder: Instance in Workspace.Terrain:GetChildren() do
+		first[holder] = true
+	end
+	local wide = BounceLight.start({
+		Map = scenery :: Instance,
+		Low = Vector3.new(-72, 0, -72),
+		High = Vector3.new(72, 0, 72),
+		Spacing = 24,
+	})
+	for _, holder: Instance in Workspace.Terrain:GetChildren() do
+		if not first[holder] then
+			holder:SetAttribute("Wide", true)
+		end
+	end
+	ReplicatedStorage:SetAttribute("WideLights", wide.Stats.Lights)
 end
 
 local ok: boolean, problem: unknown = pcall(build)
