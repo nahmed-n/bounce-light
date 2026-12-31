@@ -44,6 +44,23 @@ To compare Luau with C++:
 3. Run `require(...BvhTest)()` and save the text it returns to a file. It's about a million characters, so print it in pieces of 800.
 4. Run `out\compare_bvh.exe <file>`.
 
-Last result: the same triangle on all 100,000 rays, at most 0.00003 studs apart, and no wrong answers on 10,000 rays checked against every triangle.
+To test the `thickness` kernel, do the same with `ThicknessTest` and `out\compare_thickness.exe <file>`.
+
+Last tracer result: the same triangle on all 100,000 rays, at most 0.00003 studs apart, and no wrong answers on 10,000 rays checked against every triangle.
+
+### Thickness
+
+`thickness` measures how much solid a ray passes through. It is the first step towards light shining through thin objects. BounceLight doesn't use it yet, so `src/Bvh.luau` doesn't include it.
+
+| Check | Result |
+|---|---|
+| C++ against Luau, 200,000 rays in two shapes | At most 0.000002 studs apart |
+| Against every triangle in double precision, 20,000 rays | No wrong answers on either side |
+| Against the exact sphere formula | Error shrinks 3.9 times each time the triangles halve in size (4 expected); 0.0017 studs at 49,152 triangles |
+| Rays refused for clipping an edge | None |
+| A shape with 1 in 50 triangles missing | 2,324 of 100,000 rays refused, but 14 wrong answers got through |
+| Time | About 20 us per ray in Studio, 1.9 us in C++, on 12,288 triangles |
+
+The last check but one means meshes must be tested for holes before they are used.
 
 `KernelTest` and `out\compare.exe` do the same for the three small kernels in `intersect.h`.

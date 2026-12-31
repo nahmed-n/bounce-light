@@ -14,7 +14,7 @@ local Bvh = {}
 -- prepare every triangle, begin, buildSome until nothing is waiting, then pack.
 -- corners holds three points per triangle; centres is working space, one per
 -- triangle; order ends up as tree order -> input triangle.
--- C++: bvh.h:58
+-- C++: bvh.h:63
 function Bvh.prepare(corners: buffer, centres: buffer, order: buffer, from: number, to: number): ()
 	for i = from, to - 1 do
 		buffer.writei32(order, i * 4, i)
@@ -29,7 +29,7 @@ function Bvh.prepare(corners: buffer, centres: buffer, order: buffer, from: numb
 	end
 end
 
--- C++: bvh.h:65
+-- C++: bvh.h:70
 function Bvh.begin(jobs: buffer, triangleCount: number): (number, number)
 	buffer.writei32(jobs, 0, 0)
 	buffer.writei32(jobs, 4, 0)
@@ -39,7 +39,7 @@ end
 
 -- Works until about this many triangles have been handled. nodes needs room for
 -- two per triangle, and jobs for 128.
--- C++: bvh.h:72
+-- C++: bvh.h:77
 function Bvh.buildSome(
 	corners: buffer,
 	centres: buffer,
@@ -164,7 +164,7 @@ function Bvh.buildSome(
 end
 
 -- Copies the triangles into tree order, ready for tracing
--- C++: bvh.h:131
+-- C++: bvh.h:136
 function Bvh.pack(corners: buffer, order: buffer, triangles: buffer, start: number, end_: number): ()
 	for i = start, end_ - 1 do
 		local from: number = buffer.readi32(order, i * 4) * 3
@@ -195,7 +195,7 @@ local trace_stack: buffer = buffer.create(512) -- reused by every call; nothing 
 
 -- Follows one ray to the nearest triangle, either side. With anyHit it stops at
 -- the first thing in the way, which is all a shadow needs. The tree can't be empty.
--- C++: bvh.h:141
+-- C++: bvh.h:146
 function Bvh.trace(
 	nodes: buffer,
 	triangles: buffer,
@@ -342,8 +342,108 @@ function Bvh.trace(
 	return best, bestTriangle
 end
 
+local thickness_stack: buffer = buffer.create(512) -- reused by every call; nothing here yields
+
+-- How much solid a ray passes through, for light shining through things. Every
+-- way out adds its distance and every way in takes it away, so the order doesn't
+-- matter and gaps between limbs don't count.
+-- Starting inside a closed mesh, exits is 1. Anything else means the ray clipped
+-- an edge or left through a hole, so don't use the distance. A ray that loses a
+-- way in and a way out still gives 1, so check that meshes are closed beforehand.
+-- C++: bvh.h:218
+function Bvh.thickness(nodes: buffer, triangles: buffer, origin: vector, direction: vector): (number, number)
+	local inverseDir: vector = vector.create(
+		1 / (if math.abs(direction.x) < TINY then TINY else direction.x),
+		1 / (if math.abs(direction.y) < TINY then TINY else direction.y),
+		1 / (if math.abs(direction.z) < TINY then TINY else direction.z)
+	)
+	local total: number = 0
+	local exits: number = 0
+	local depth: number = 1
+	buffer.writei32(thickness_stack, 0, 0)
+	while depth > 0 do
+		depth = depth - 1
+		local current: number = buffer.readi32(thickness_stack, depth * 4)
+		local at: number = current * 32
+		local at_2: number = current * 32 + 12
+		local low: vector = vector.create(
+			buffer.readf32(nodes, at),
+			buffer.readf32(nodes, at + 4),
+			buffer.readf32(nodes, at + 8)
+		)
+		local high: vector = vector.create(
+			buffer.readf32(nodes, at_2),
+			buffer.readf32(nodes, at_2 + 4),
+			buffer.readf32(nodes, at_2 + 8)
+		)
+		local a: vector = (low - origin) * inverseDir
+		local b: vector = (high - origin) * inverseDir
+		local enter: vector = vector.min(a, b)
+		local leave: vector = vector.max(a, b)
+		local nearest: number = math.max(enter.x, enter.y, enter.z, 0)
+		local farthest: number = math.min(leave.x, leave.y, leave.z, math.huge)
+		if (if nearest <= farthest then nearest else math.huge) == math.huge then
+			continue
+		end
+		local first: number = buffer.readi32(nodes, current * 32 + 24)
+		local count: number = buffer.readi32(nodes, current * 32 + 28)
+		if count == 0 then
+			buffer.writei32(thickness_stack, depth * 4, first)
+			buffer.writei32(thickness_stack, (depth + 1) * 4, first + 1)
+			depth = depth + 2
+			continue
+		end
+		for i = first, first + count - 1 do
+			local at_3: number = i * 36
+			local triangle_corner: vector = vector.create(
+				buffer.readf32(triangles, at_3),
+				buffer.readf32(triangles, at_3 + 4),
+				buffer.readf32(triangles, at_3 + 8)
+			)
+			local triangle_edge1: vector = vector.create(
+				buffer.readf32(triangles, at_3 + 12),
+				buffer.readf32(triangles, at_3 + 16),
+				buffer.readf32(triangles, at_3 + 20)
+			)
+			local triangle_edge2: vector = vector.create(
+				buffer.readf32(triangles, at_3 + 24),
+				buffer.readf32(triangles, at_3 + 28),
+				buffer.readf32(triangles, at_3 + 32)
+			)
+			local p: vector = vector.cross(direction, triangle_edge2)
+			local det: number = vector.dot(triangle_edge1, p)
+			if math.abs(det) <= TINY then
+				continue
+			end
+			local inverseDet: number = 1 / det
+			local s: vector = origin - triangle_corner
+			local u: number = vector.dot(s, p) * inverseDet
+			if u < 0 or u > 1 then
+				continue
+			end
+			local q: vector = vector.cross(s, triangle_edge1)
+			local v: number = vector.dot(direction, q) * inverseDet
+			if v < 0 or u + v > 1 then
+				continue
+			end
+			local distance: number = vector.dot(triangle_edge2, q) * inverseDet
+			if distance <= 0 then
+				continue
+			end
+			if det < 0 then
+				total = total + distance
+				exits = exits + 1
+			else
+				total = total - distance
+				exits = exits - 1
+			end
+		end
+	end
+	return total, exits
+end
+
 -- The direction a triangle faces, with length 1
--- C++: bvh.h:208
+-- C++: bvh.h:264
 function Bvh.normal(triangles: buffer, triangle: number): vector
 	local at: number = triangle * 36 + 12
 	local at_2: number = triangle * 36 + 24

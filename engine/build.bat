@@ -9,6 +9,7 @@ if not exist "%~dp0out" mkdir "%~dp0out"
 pushd "%~dp0out"
 cl /nologo /std:c++17 /O2 /fp:precise /EHsc /W4 "..\tests\compare.cpp" /Fe:compare.exe
 if not errorlevel 1 cl /nologo /std:c++17 /O2 /fp:precise /EHsc /W4 "..\tests\compare_bvh.cpp" /Fe:compare_bvh.exe
+if not errorlevel 1 cl /nologo /std:c++17 /O2 /fp:precise /EHsc /W4 "..\tests\compare_thickness.cpp" /Fe:compare_thickness.exe
 set "RESULT=%ERRORLEVEL%"
 popd
 exit /b %RESULT%

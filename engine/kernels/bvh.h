@@ -25,6 +25,11 @@ struct Hit {
     int triangle;   // in tree order; -1 for a miss
 };
 
+struct Thickness {
+    float distance; // solid the ray passes through, in lengths of the direction
+    int exits;      // times it leaves the solid minus times it enters
+};
+
 struct Job { // part of the tree still to build
     int node;
     int first;
@@ -202,6 +207,57 @@ KERNEL Hit trace(View<Node> nodes, View<Triangle> triangles, vec3 origin, vec3 d
     }
     if (bestTriangle < 0) return Hit{MISS, -1};
     return Hit{best, bestTriangle};
+}
+
+// How much solid a ray passes through, for light shining through things. Every
+// way out adds its distance and every way in takes it away, so the order doesn't
+// matter and gaps between limbs don't count.
+// Starting inside a closed mesh, exits is 1. Anything else means the ray clipped
+// an edge or left through a hole, so don't use the distance. A ray that loses a
+// way in and a way out still gives 1, so check that meshes are closed beforehand.
+KERNEL Thickness thickness(View<Node> nodes, View<Triangle> triangles, vec3 origin, vec3 direction) {
+    vec3 inverseDir = {inverse(direction.x), inverse(direction.y), inverse(direction.z)};
+    float total = 0;
+    int exits = 0;
+    int stack[128];
+    int depth = 1;
+    stack[0] = 0;
+    while (depth > 0) {
+        depth--;
+        int current = stack[depth];
+        if (enterBox(origin, inverseDir, nodes[current].low, nodes[current].high, MISS) == MISS) continue;
+        int first = nodes[current].first;
+        int count = nodes[current].count;
+        if (count == 0) {
+            stack[depth] = first;
+            stack[depth + 1] = first + 1;
+            depth += 2;
+            continue;
+        }
+        for (int i = first; i < first + count; i++) {
+            Triangle triangle = triangles[i];
+            vec3 p = cross(direction, triangle.edge2);
+            float det = dot(triangle.edge1, p);
+            if (absf(det) <= TINY) continue;
+            float inverseDet = 1.0f / det;
+            vec3 s = origin - triangle.corner;
+            float u = dot(s, p) * inverseDet;
+            if (u < 0 || u > 1) continue;
+            vec3 q = cross(s, triangle.edge1);
+            float v = dot(direction, q) * inverseDet;
+            if (v < 0 || u + v > 1) continue;
+            float distance = dot(triangle.edge2, q) * inverseDet;
+            if (distance <= 0) continue;
+            if (det < 0) { // facing the same way as the ray, so this is a way out
+                total += distance;
+                exits++;
+            } else {
+                total -= distance;
+                exits--;
+            }
+        }
+    }
+    return Thickness{total, exits};
 }
 
 // The direction a triangle faces, with length 1
