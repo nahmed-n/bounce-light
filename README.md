@@ -4,9 +4,9 @@
 
 It ray traces your map on the server and shows the result with ordinary `PointLight`s, so players' devices do no ray tracing.
 
-![A neon sign and plain floor, without and with BounceLight](docs/compare-neon.jpg)
+![Moving view of a neon-lit yard at night, Roblox lighting alone on the left and with BounceLight on the right](docs/demo-neon.gif)
 
-Both pictures are the same plain blocks with a new place's lighting settings. Nothing was added by hand.
+Both sides are the same plain blocks, camera path and lighting settings, recorded in Roblox Studio. No lights were placed by hand. There are [two more recordings](docs/COMPARISON.md#see-it-moving), in shade and over a full day.
 
 ## Why use it?
 

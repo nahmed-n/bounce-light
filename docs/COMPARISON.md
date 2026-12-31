@@ -18,6 +18,26 @@ Every scene here is made of plain blocks, with the lighting settings of a new Ro
 | Graphics cost | None extra | About 0.7 ms a frame for 89 lights |
 | Server cost | None | Some memory, and short bursts of work when the sky changes |
 
+## See it moving
+
+Each scene was recorded twice in a Roblox Studio playtest, with the same camera path and timing. The only change is whether BounceLight's lights are on.
+
+**Neon at night.** The signs glow on both sides, but only BounceLight's side lights the floor, walls and blocks around them.
+
+![Neon-lit yard at night, without and with BounceLight](demo-neon.gif)
+
+**Shade on a sunny day.** The difference is gentler: the shade is brighter and warmer, lit by the sunny floor and a red wall just out of view.
+
+![Covered walkway in daylight, without and with BounceLight](demo-shade.gif)
+
+**A full day in 12 seconds.** The street changes most at night. Around midday the two sides look almost the same, because direct sun drowns out the bounces.
+
+![Street of plain blocks over a full day, without and with BounceLight](demo-day.gif)
+
+We also filmed this town from above, and the difference was hard to see. Here, BounceLight mattered most at street level after dark, and least in wide or midday views.
+
+The jumps in light near 6:00 and 18:00 are on both sides: that is Roblox switching between sun and moon. `Interval` was 0.1 for this recording so the bounced light could keep up with such a fast day; the other settings were the defaults. The first two used `Spacing` 14.
+
 ## Test 1: neon at night
 
 ![A cyan neon sign and white floor, without and with BounceLight](compare-neon.jpg)
