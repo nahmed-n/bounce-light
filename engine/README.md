@@ -48,10 +48,11 @@ To test the `thickness` kernel, do the same with `ThicknessTest` and `out\compar
 
 Last tracer result: the same triangle on all 100,000 rays, at most 0.00003 studs apart, and no wrong answers on 10,000 rays checked against every triangle.
 
-### Two studies
+### Three studies
 
 - `tests/range_model.py` models how shorter light ranges change overlap and brightness.
 - `tests/soft_sun.cpp` tests four rays toward the sun instead of one. It gave slightly steadier lights only with a sun much bigger than the real one, and cost four times the tracing, so it was not added.
+- `tests/second_bounce.cpp` compares ways to follow light for more than one bounce with a path tracer. Tracing a second bounce did not pass its test. Checking how much sky each surface sees during setup, then borrowing light from nearby probes, cut the error from 66% to 12% on fresh scenes with no extra rays at each update. It is not in the package yet.
 
 ### Thickness
 
