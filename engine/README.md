@@ -50,7 +50,7 @@ Last tracer result: the same triangle on all 100,000 rays, at most 0.00003 studs
 
 ### Thickness
 
-`thickness` measures how much solid a ray passes through. `src/ThicknessMask.luau` uses it to work out how light shines through thin objects. `tests/translucency_meshes.py` makes the candle, leaf and statue used to test that, in Blender.
+`thickness` measures how much solid a ray passes through. `src/ThicknessMask.luau` uses it to work out how light shines through thin objects. `tests/translucency_meshes.py` makes the candle, leaf and statue used to test that, in Blender, and `tests/translucency_reference.cpp` checks the glow against a physical light simulation.
 
 | Check | Result |
 |---|---|
