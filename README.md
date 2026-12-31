@@ -119,7 +119,7 @@ Using Rojo? The project file is [`default.project.json`](default.project.json).
 | Bigger than that | Light only where players go, with `Low` and `High`, or raise `MaxLights` |
 | Millions of triangles | Raise `MinPartSize` to skip small details, and use fewer `Threads` to save memory |
 
-Lights reach 60 studs at most. They blend best when spacing is 24 or less, and BounceLight warns you if they're too far apart to blend at all.
+Each light reaches 1.5 times the spacing, up to 60 studs, and less in low rooms. They blend best when spacing is 24 or less, and BounceLight warns you if they're too far apart to blend at all.
 
 ## Options
 
@@ -128,8 +128,8 @@ Lights reach 60 studs at most. They blend best when spacing is 24 or less, and B
 | `Map` | `workspace` | What to trace |
 | `Low`, `High` | The whole map | Corners of the area to light |
 | `Spacing` | 24 | Studs between lights |
-| `Height` | 0.7 x spacing, up to 16 | Studs above the ground |
-| `MaxLights` | 200 | Spacing grows to stay under this |
+| `Height` | 0.7 x spacing, up to 16 | Studs above the floor. Lower in rooms with a low ceiling |
+| `MaxLights` | 200 | Spacing grows to stay under this. Every floor of a building counts |
 | `Strength` | 1 | Brightness; 0.5 is half |
 | `FullBounces` | `true` | Follows light past its first bounce, and checks which surfaces can see the sky and each other. `false` starts up sooner, but is less accurate and too bright indoors |
 | `Threads` | 4, or 1 for tiny maps | Each keeps its own copy of the map |
@@ -147,14 +147,14 @@ If the sun and sky stay still, the light is worked out once and the server does 
 - **Moving parts aren't seen.** The map is read once, when it starts. Unanchored parts are skipped.
 - **Balls, cylinders, wedges and unions are traced as boxes.** So are meshes you haven't baked.
 - **You can only bake meshes you or the game's owner own.**
-- **Lights don't cast shadows**, so a little light can leak through thin walls.
+- **Lights don't cast shadows**, so some light leaks through walls and floors.
 - **Colours only**: textures on parts are ignored.
 
 Tag anything with `BounceLightIgnore` to leave it out.
 
 ## How it works
 
-Probes are placed over the map in a grid. Each sends out 128 rays once and remembers the surfaces it sees. As the sun moves, only shadow rays from those surfaces are traced again, then each probe's average light becomes a `PointLight`'s colour and brightness.
+Probes are placed over the map in a grid, with one on each floor of a building that has at least 7 studs of headroom. Each sends out 128 rays once and remembers the surfaces it sees. As the sun moves, only shadow rays from those surfaces are traced again, then each probe's average light becomes a `PointLight`'s colour and brightness.
 
 The ray tracer is written in C++ and turned into strict, typed Luau by a small compiler in [`engine/`](engine/README.md). Both versions are tested against each other on the same 100,000 rays.
 

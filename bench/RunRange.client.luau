@@ -51,9 +51,9 @@ local function middle(values: { number }, share: number): number
 	return values[math.clamp(math.ceil(#values * share), 1, #values)]
 end
 
--- How BounceLight dims lights that overlap more; the same formula as start()
+-- How BounceLight dims lights that reach further; floorLight() in the package
 local function scaleFor(range: number, pitch: number): number
-	return 1 / (1 + 0.79 * math.max(range / pitch - 1.05, 0))
+	return 1 / ((0.864 * range) ^ 0.842 - math.min(pitch * 0.7, 16) ^ 0.842)
 end
 
 local function findLamps(): { PointLight }

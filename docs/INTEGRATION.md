@@ -85,8 +85,8 @@ Then adjust BounceLight itself:
 | Too weak | `Strength = 1.5` |
 | Rooms got darker after an update | `FullBounces` is now on by default, which is more accurate. `FullBounces = false` brings back the old look |
 | Rooms are too bright deep inside | Check that `FullBounces` isn't set to `false`. A closed room still isn't black, because these lights shine through walls |
-| Patchy, with visible spots | A smaller `Spacing`, or more `Height` |
-| Coming through thin walls | A smaller `Spacing`, or thicker walls |
+| Patchy, with visible spots | A smaller `Spacing`, or more `Height`. Rooms with neon show this most |
+| Coming through walls or floors | A smaller `Spacing`, which also shortens each light's reach |
 | Too costly on weak devices | A smaller `MaxLights`, or light only part of the map with `Low` and `High` |
 
 ## Day and night

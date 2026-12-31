@@ -36,7 +36,7 @@ export type Grid = {
 	pitchZ: number,
 	countX: number,
 	countZ: number,
-	probes: { number }, -- cell -> probe, 0 for none; along z first
+	probes: { { number } }, -- cell -> the probes on each of its floors; along z first
 	places: { Vector3 }, -- where each probe is
 }
 
@@ -145,6 +145,29 @@ local function canSee(scene: RayTracer.Scene, x: number, y: number, z: number, t
 	return blocker < 0
 end
 
+-- Of the probes on a cell's floors, the nearest in height that a surface can see.
+-- It must see the one at place, because that is where the surface was seen from.
+local function nearestSeen(
+	world: World,
+	grid: Grid,
+	probes: { number },
+	place: Vector3,
+	x: number,
+	y: number,
+	z: number
+): number?
+	local nearest: number? = nil
+	local least: number = math.huge
+	for _, probe: number in probes do
+		local at: Vector3 = grid.places[probe]
+		local gap: number = math.abs(at.Y - y)
+		if gap < least and (at == place or canSee(world.scene, x, y, z, at)) then
+			nearest, least = probe, gap
+		end
+	end
+	return nearest
+end
+
 -- How much of the light at other probes comes back through the surfaces this one
 -- sees: probe, red, green, blue, probe, red, ... It never changes, so once will do.
 -- A surface only borrows from probes it can see, so light can't pass through walls.
@@ -166,10 +189,8 @@ function BounceTracing.borrow(world: World, probe: Probe, place: Vector3, grid: 
 			local cx: number, cz: number = x + corner % 2, z + corner // 2
 			local weight: number = (1 - math.abs(cellX - cx)) * (1 - math.abs(cellZ - cz))
 			if weight > 0 and cx >= 0 and cz >= 0 and cx < grid.countX and cz < grid.countZ then
-				local other: number = grid.probes[cx * grid.countZ + cz + 1]
-				local from: Vector3? = grid.places[other]
-				-- It must see its own probe, because that is where it was seen from
-				if from and (from == place or canSee(world.scene, px, py, pz, from)) then
+				local other: number? = nearestSeen(world, grid, grid.probes[cx * grid.countZ + cz + 1], place, px, py, pz)
+				if other then
 					table.insert(near, other)
 					table.insert(weights, weight)
 					total += weight

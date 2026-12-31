@@ -38,7 +38,7 @@ So the ranges were compared another way: eight dimmer copies of every light, swi
 | 57 studs | 5.1% less | 7.4% less | 1.0% lower |
 | 54 studs | 9.8% less | 14.2% less | 2.7% lower |
 
-The lights are only part of a frame, so 54 studs would save roughly 3 to 5% of all graphics time at street level. **The default is still 60**, until there are results from phones.
+The lights are only part of a frame, so 54 studs would save roughly 3 to 5% of all graphics time at street level. **The default stayed at 60 at the time**, as there were no results from phones.
 
 ### The files
 

@@ -46,6 +46,12 @@ export type Run = {
 	Stop: (self: Run) -> (),
 }
 
+type Place = {
+	at: Vector3,
+	range: number,
+	gain: number, -- brightness for the light arriving there
+}
+
 type Answer = { seconds: number, values: { any } }
 
 type Team = {
@@ -61,7 +67,13 @@ local LIGHT_SCALE: number = 1.8
 local MAX_BRIGHTNESS: number = 0.8
 local MAX_RANGE: number = 60 -- the most a PointLight allows; lights further apart than this can't blend
 local RANGE_CAP: number = 60 -- the most we use; lower is cheaper but overlaps less
-local REACH: number = 2.6 -- light range as a multiple of spacing; less leaves visible circles
+local REACH: number = 1.5 -- light range as a multiple of spacing; less leaves visible circles
+local TUNED_REACH: number = 2.6 -- the reach the brightness was tuned at
+local ROOM_REACH: number = 2 -- range under a ceiling, as a multiple of the room's height, to spare the floors around it
+local LEAST_REACH: number = 1.25 -- but never less than this multiple of spacing
+local MIN_ROOM: number = 7 -- studs of space above a floor worth lighting
+local FADE_START: number = 0.864 -- share of its range a PointLight lights fully, measured in Studio
+local FADE_POWER: number = 0.842 -- how the light it adds to the floor grows with that
 local SMALL_MAP: number = 5000 -- triangles; one thread is plenty below this
 local BOUNCES: number = 4 -- extra bounces with FullBounces; more add almost nothing
 local SETUP_SLICE: number = 0.008 -- seconds of setup work before letting a frame through
@@ -177,23 +189,49 @@ local function bounceOn(first: { number }, links: { { number } }): { number }
 	return light
 end
 
--- The lowest surface that faces up below a point, or nil over empty space
-local function groundBelow(scene: RayTracer.Scene, x: number, top: number, z: number, depth: number): number?
-	local ground: number? = nil
+-- How much light a PointLight adds to a wide floor below it. Roblox doesn't publish
+-- its falloff; this fits screenshots of single lights to about 2%.
+local function floorLight(range: number, height: number): number
+	return height * math.max((FADE_START * range) ^ FADE_POWER - height ^ FADE_POWER, 0.1)
+end
+
+-- The floors below a point that are worth lighting, lowest first: the height of
+-- each and the space above it. A roof is left out, unless it is all there is.
+local function floorsBelow(scene: RayTracer.Scene, x: number, top: number, z: number, depth: number): { Vector2 }
+	local found: { Vector2 } = {}
 	local y: number = top
-	for _ = 1, 32 do
+	local above: number = math.huge -- the last surface passed
+	local inside: number = 0 -- how many solids the ray is in
+	for _ = 1, 64 do
 		local distance: number, triangle: number = RayTracer.trace(scene, x, y, z, 0, -1, 0, depth, false)
 		if triangle < 0 then
 			break
 		end
 		y -= distance
 		local _, up: number = RayTracer.normal(scene, triangle)
-		if up > 0.3 then
-			ground = y
+		if up > 0 then
+			if up > 0.3 then
+				table.insert(found, 1, Vector2.new(y, if inside > 0 then 0 else above - y))
+			end
+			inside += 1
+		else
+			inside = math.max(inside - 1, 0)
 		end
+		above = y
 		y -= 0.01
 	end
-	return ground
+	local floors: { Vector2 } = {}
+	for _, floor: Vector2 in found do
+		local isOpen: boolean = floor.Y == math.huge
+		local isRoof: boolean = isOpen and (#floors > 0 or floor.X - found[1].X > MIN_ROOM)
+		if floor.Y >= MIN_ROOM and not isRoof then
+			table.insert(floors, floor)
+		end
+	end
+	if #floors == 0 and #found > 0 then
+		table.insert(floors, Vector2.new(found[1].X, math.huge))
+	end
+	return floors
 end
 
 local function findPlaces(
@@ -204,18 +242,30 @@ local function findPlaces(
 	spacing: number,
 	height: number,
 	rest: () -> ()
-): { Vector3 }
-	local places: { Vector3 } = {}
+): { Place }
+	local places: { Place } = {}
 	local countX: number = math.max(math.floor((high.X - low.X) / spacing), 1)
 	local countZ: number = math.max(math.floor((high.Z - low.Z) / spacing), 1)
 	local depth: number = geometry.high.Y - geometry.low.Y + 2
+	local tuned: number = math.min(spacing * TUNED_REACH, MAX_RANGE)
+	-- The more lights overlap, the dimmer each one has to be
+	local scale: number = LIGHT_SCALE / (1 + 0.79 * math.max(tuned / spacing - 1.05, 0))
 	for i = 0, countX - 1 do
 		for k = 0, countZ - 1 do
 			local x: number = low.X + (high.X - low.X) * (i + 0.5) / countX
 			local z: number = low.Z + (high.Z - low.Z) * (k + 0.5) / countZ
-			local ground: number? = groundBelow(scene, x, geometry.high.Y + 1, z, depth)
-			if ground then
-				table.insert(places, Vector3.new(x, ground + height, z))
+			for _, floor: Vector2 in floorsBelow(scene, x, geometry.high.Y + 1, z, depth) do
+				local rise: number = math.min(height, floor.Y * 0.7)
+				local range: number = math.min(
+					math.max(spacing * REACH, rise * REACH),
+					math.max(floor.Y * ROOM_REACH, spacing * LEAST_REACH),
+					RANGE_CAP
+				)
+				table.insert(places, {
+					at = Vector3.new(x, floor.X + rise, z),
+					range = range,
+					gain = scale * floorLight(tuned, height) / floorLight(range, rise),
+				})
 			end
 			rest()
 		end
@@ -275,21 +325,31 @@ function BounceLight.start(options: Options?): Run
 	local wanted: number = chosen.Spacing or 24
 	local spacing: number = math.max(wanted, math.sqrt(area / math.max(chosen.MaxLights or 200, 1)))
 	local height: number = chosen.Height or math.min(spacing * 0.7, 16)
-	local range: number = math.min(spacing * REACH, RANGE_CAP)
-	-- The more lights overlap, the dimmer each one has to be
-	local scale: number = LIGHT_SCALE * strength / (1 + 0.79 * math.max(range / spacing - 1.05, 0))
+	local places: { Place } = findPlaces(world.scene, geometry, low, high, spacing, height, rest)
+	for _ = 1, 4 do -- a building with many floors can go over the limit
+		local over: number = #places / math.max(chosen.MaxLights or 200, 1)
+		if over <= 1 then
+			break
+		end
+		spacing *= math.sqrt(over) * 1.02
+		height = chosen.Height or math.min(spacing * 0.7, 16)
+		places = findPlaces(world.scene, geometry, low, high, spacing, height, rest)
+	end
 	if spacing > MAX_RANGE then
 		warn(string.format("[BounceLight] Lights are %.0f studs apart, too far to blend; light a smaller area or raise MaxLights", spacing))
 	end
-	local places: { Vector3 } = findPlaces(world.scene, geometry, low, high, spacing, height, rest)
 
 	-- Deal the probes out in turn, so busy and quiet areas are shared evenly
 	local shares: { { Vector3 } } = {}
+	local dealt: { { Place } } = {}
 	for i = 1, #team.actors do
 		shares[i] = {}
+		dealt[i] = {}
 	end
-	for i, place: Vector3 in places do
-		table.insert(shares[(i - 1) % #team.actors + 1], place)
+	for i, place: Place in places do
+		local to: number = (i - 1) % #team.actors + 1
+		table.insert(shares[to], place.at)
+		table.insert(dealt[to], place)
 	end
 
 	local stats: Stats = {
@@ -316,9 +376,12 @@ function BounceLight.start(options: Options?): Run
 			pitchZ = (high.Z - low.Z) / countZ,
 			countX = countX,
 			countZ = countZ,
-			probes = table.create(countX * countZ, 0),
+			probes = table.create(countX * countZ),
 			places = {},
 		}
+		for cell = 1, countX * countZ do
+			grid.probes[cell] = {}
+		end
 		local count: number = 0
 		for i, list: { PointLight | false } in lights do
 			for k, light: PointLight | false in list do
@@ -327,7 +390,7 @@ function BounceLight.start(options: Options?): Run
 					local place: Vector3 = shares[i][k]
 					local x: number = math.floor((place.X - grid.x) / grid.pitchX)
 					local z: number = math.floor((place.Z - grid.z) / grid.pitchZ)
-					grid.probes[x * countZ + z + 1] = count
+					table.insert(grid.probes[x * countZ + z + 1], count)
 					grid.places[count] = place
 				end
 			end
@@ -361,7 +424,7 @@ function BounceLight.start(options: Options?): Run
 			for i, share: { Vector3 } in shares do
 				lights[i] = {}
 				for k, usable: boolean in team.answers[i].values do
-					lights[i][k] = if usable then makeLight(share[k], range) else false
+					lights[i][k] = if usable then makeLight(share[k], dealt[i][k].range) else false
 					stats.Lights += if usable then 1 else 0
 				end
 			end
@@ -395,8 +458,8 @@ function BounceLight.start(options: Options?): Run
 			values = bounceOn(values, links)
 		end
 		local at: number = 0
-		for _, list: { PointLight | false } in lights do
-			for _, light: PointLight | false in list do
+		for i, list: { PointLight | false } in lights do
+			for k, light: PointLight | false in list do
 				if light then
 					local red: number, green: number, blue: number = values[at + 1], values[at + 2], values[at + 3]
 					at += 3
@@ -404,7 +467,7 @@ function BounceLight.start(options: Options?): Run
 					if strongest > 0 then
 						light.Color = Color3.new(red / strongest, green / strongest, blue / strongest)
 					end
-					light.Brightness = math.min(strongest * scale, MAX_BRIGHTNESS)
+					light.Brightness = math.min(strongest * strength * dealt[i][k].gain, MAX_BRIGHTNESS)
 				end
 			end
 		end

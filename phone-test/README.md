@@ -2,7 +2,7 @@
 
 A small game that measures what BounceLight costs on a real phone. **Results from phones are very welcome**, because the numbers in the docs come from one laptop.
 
-It compares 100 and 25 glowing objects with the glow off and on, and the bounced light on its own. It also tries 100 objects that all face different ways, and bounced lights that reach 60, 57 and 54 studs. It takes about two and a half minutes.
+It compares 100 and 25 glowing objects with the glow off and on, and the bounced light on its own. It also tries 100 objects that all face different ways, and bounced lights that reach 60, 48 and 36 studs. It takes about two and a half minutes.
 
 ## Running it
 
@@ -28,7 +28,7 @@ Then [open an issue](https://github.com/nahmed-n/bounce-light/issues) with a scr
 Some rows need a word of explanation:
 
 - **100 turned** has the same objects as **100 glowing**, each turned a different way.
-- **Range 60, 57 and 54** use their own lights, exactly 24 studs apart. Compare them with each other, not with **Bounced light**, whose lights are 20 studs apart. Shorter ranges are made slightly brighter, as BounceLight itself would do.
+- **Range 60, 48 and 36** use their own lights, exactly 24 studs apart. Compare them with each other, not with **Bounced light**, whose lights are 20 studs apart. Shorter ranges are made brighter, as BounceLight itself does. 36 is what it uses at this spacing.
 - **Below about 30 FPS**, some glow images may still be loading while the glowing rows are measured, which can make them look slower.
 
 The first six rows measure the same things as earlier versions of this test, so they can be compared. An earlier version was checked in Studio, including on a simulated phone, but there are no results from real phones here yet.
