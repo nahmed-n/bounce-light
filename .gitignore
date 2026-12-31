@@ -3,3 +3,6 @@ __pycache__/
 *.rbxl
 *.rbxlx
 *.rbxl.lock
+
+# The phone test is meant to be downloaded
+!phone-test/BounceLightPhoneTest.rbxlx
