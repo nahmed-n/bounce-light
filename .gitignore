@@ -1,0 +1,5 @@
+engine/out/
+__pycache__/
+*.rbxl
+*.rbxlx
+*.rbxl.lock

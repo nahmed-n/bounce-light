@@ -1,0 +1,362 @@
+--!strict
+-- BounceLight: soft coloured light bouncing off your map, worked out by ray
+-- tracing on the server and shown with ordinary PointLights.
+--
+--   local BounceLight = require(game.ServerScriptService.BounceLight)
+--   BounceLight.start({ Map = workspace.Map })
+--
+-- The map is read once, when it starts. Terrain and moving parts aren't traced.
+local Lighting = game:GetService("Lighting")
+local RunService = game:GetService("RunService")
+
+local BounceTracing = require(script.BounceTracing)
+local RayTracer = require(script.RayTracer)
+local SceneGeometry = require(script.SceneGeometry)
+
+export type Sky = BounceTracing.Sky
+
+export type Options = {
+	Map: Instance?, -- what to trace; workspace if left out
+	Low: Vector3?, -- corners of the area to light; the whole map if left out
+	High: Vector3?,
+	Spacing: number?, -- studs between lights
+	Height: number?, -- studs above the ground
+	MaxLights: number?, -- spacing grows to stay under this
+	Strength: number?, -- 1 is normal; 0.5 is half as bright
+	Threads: number?, -- each one keeps its own copy of the map
+	MinPartSize: number?, -- parts smaller than this are ignored
+	Interval: number?, -- seconds between checks for a changed sky
+	Sky: (() -> Sky)?, -- your own sun and sky; read from Lighting if left out
+}
+
+export type Stats = {
+	Triangles: number,
+	Lights: number,
+	Threads: number,
+	SetupSeconds: number,
+	UpdateSeconds: number, -- the last update, from start to finish
+	TracingSeconds: number, -- the last update, added up over the threads
+	Updates: number,
+}
+
+export type Run = {
+	Stats: Stats,
+	Stop: (self: Run) -> (),
+}
+
+type Answer = { seconds: number, values: { any } }
+
+type Team = {
+	folder: Folder,
+	actors: { Actor },
+	answers: { [number]: Answer },
+	turn: number,
+	running: boolean,
+}
+
+local PATIENCE: number = 30 -- seconds to wait for a thread before giving up on it
+local LIGHT_SCALE: number = 1.8
+local MAX_BRIGHTNESS: number = 0.8
+local MAX_RANGE: number = 60 -- the most a PointLight allows
+local REACH: number = 2.6 -- light range as a multiple of spacing; less leaves visible circles
+local SMALL_MAP: number = 5000 -- triangles; one thread is plenty below this
+local SETUP_SLICE: number = 0.008 -- seconds of setup work before letting a frame through
+
+local SUNLIGHT: Color3 = Color3.fromRGB(255, 240, 214)
+local SUNSET: Color3 = Color3.fromRGB(255, 140, 84)
+local MOONLIGHT: Color3 = Color3.fromRGB(110, 140, 230)
+
+-- The sun, moon and sky as Lighting has them now
+local function skyFromLighting(): Sky
+	local toSun: Vector3 = Lighting:GetSunDirection()
+	local toMoon: Vector3 = Lighting:GetMoonDirection()
+	local sunUp: number = math.clamp(toSun.Y / 0.2, 0, 1) -- fades out as it reaches the horizon
+	local moonUp: number = math.clamp(toMoon.Y / 0.2, 0, 1)
+	local isDay: boolean = sunUp > 0
+	local power: number = math.clamp(Lighting.Brightness / 2.8, 0, 2)
+	return {
+		toLight = if isDay then toSun else toMoon,
+		light = if isDay then SUNSET:Lerp(SUNLIGHT, sunUp) else MOONLIGHT,
+		strength = power * (if isDay then sunUp * 0.45 else moonUp * 0.1),
+		fill = Lighting.OutdoorAmbient,
+		fillStrength = math.lerp(0.4, 0.15, sunUp), -- daylight already fills in plenty
+		glow = math.lerp(2.5, 0.3, sunUp),
+	}
+end
+
+local function isSameSky(a: Sky, b: Sky): boolean
+	local function near(x: Color3, y: Color3): boolean
+		return math.abs(x.R - y.R) + math.abs(x.G - y.G) + math.abs(x.B - y.B) < 0.01
+	end
+	return a.toLight:Dot(b.toLight) > 0.99999 -- about a quarter of a degree
+		and near(a.light, b.light)
+		and near(a.fill, b.fill)
+		and math.abs(a.strength - b.strength) < 0.005
+		and math.abs(a.fillStrength - b.fillStrength) < 0.005
+		and math.abs(a.glow - b.glow) < 0.01
+end
+
+-- Waits until every thread has answered this turn. False if stopped or stuck.
+local function collect(team: Team): boolean
+	local deadline: number = os.clock() + PATIENCE
+	while team.running do
+		local waiting: boolean = false
+		for i = 1, #team.actors do
+			waiting = waiting or team.answers[i] == nil
+		end
+		if not waiting then
+			return true
+		end
+		if os.clock() > deadline then
+			warn("[BounceLight] A tracing thread stopped answering, so the lights are frozen")
+			return false
+		end
+		RunService.Heartbeat:Wait()
+	end
+	return false
+end
+
+local function nextTurn(team: Team): number
+	team.turn += 1
+	table.clear(team.answers)
+	return team.turn
+end
+
+local function startTeam(threads: number): Team
+	local folder: Folder = Instance.new("Folder")
+	folder.Name = "Threads"
+	local team: Team = { folder = folder, actors = {}, answers = {}, turn = 0, running = true }
+
+	local results: BindableEvent = Instance.new("BindableEvent")
+	results.Name = "Results"
+	results.Event:Connect(function(worker: number, turn: number, seconds: number, values: { any }): ()
+		if turn == team.turn then -- anything else is a late answer to an old question
+			team.answers[worker] = { seconds = seconds, values = values }
+		end
+	end)
+	results.Parent = folder
+
+	for i = 1, threads do
+		local actor: Actor = Instance.new("Actor")
+		actor.Name = "Thread" .. i
+		actor:SetAttribute("Worker", i)
+		local code: Script = script.LightWorker:Clone()
+		code.Enabled = true
+		code.Parent = actor
+		actor.Parent = folder
+		team.actors[i] = actor
+	end
+	folder.Parent = script
+	return team
+end
+
+-- The lowest surface that faces up below a point, or nil over empty space
+local function groundBelow(scene: RayTracer.Scene, x: number, top: number, z: number, depth: number): number?
+	local ground: number? = nil
+	local y: number = top
+	for _ = 1, 32 do
+		local distance: number, triangle: number = RayTracer.trace(scene, x, y, z, 0, -1, 0, depth, false)
+		if triangle < 0 then
+			break
+		end
+		y -= distance
+		local _, up: number = RayTracer.normal(scene, triangle)
+		if up > 0.3 then
+			ground = y
+		end
+		y -= 0.01
+	end
+	return ground
+end
+
+local function findPlaces(
+	scene: RayTracer.Scene,
+	geometry: SceneGeometry.Geometry,
+	low: Vector3,
+	high: Vector3,
+	spacing: number,
+	height: number,
+	rest: () -> ()
+): { Vector3 }
+	local places: { Vector3 } = {}
+	local countX: number = math.max(math.floor((high.X - low.X) / spacing), 1)
+	local countZ: number = math.max(math.floor((high.Z - low.Z) / spacing), 1)
+	local depth: number = geometry.high.Y - geometry.low.Y + 2
+	for i = 0, countX - 1 do
+		for k = 0, countZ - 1 do
+			local x: number = low.X + (high.X - low.X) * (i + 0.5) / countX
+			local z: number = low.Z + (high.Z - low.Z) * (k + 0.5) / countZ
+			local ground: number? = groundBelow(scene, x, geometry.high.Y + 1, z, depth)
+			if ground then
+				table.insert(places, Vector3.new(x, ground + height, z))
+			end
+			rest()
+		end
+	end
+	return places
+end
+
+local function makeLight(position: Vector3, range: number): PointLight
+	local holder: Attachment = Instance.new("Attachment")
+	holder.Name = "BounceLight"
+	local light: PointLight = Instance.new("PointLight")
+	light.Range = range
+	light.Shadows = false
+	light.Brightness = 0
+	light.Parent = holder
+	holder.Parent = workspace.Terrain -- always loaded, unlike parts that can stream out
+	holder.WorldPosition = position
+	return light
+end
+
+local BounceLight = {}
+
+-- Reads the map, places the lights and keeps them in step with the sky.
+-- Yields while it sets up; use task.spawn if you don't want to wait.
+function BounceLight.start(options: Options?): Run
+	assert(RunService:IsServer(), "BounceLight runs on the server")
+	local chosen: Options = options or {}
+	local started: number = os.clock()
+	local readSky: () -> Sky = chosen.Sky or skyFromLighting
+	local strength: number = chosen.Strength or 1
+
+	local sliceStart: number = os.clock()
+	local function rest(): ()
+		if os.clock() - sliceStart > SETUP_SLICE then
+			RunService.Heartbeat:Wait()
+			sliceStart = os.clock()
+		end
+	end
+
+	local geometry: SceneGeometry.Geometry =
+		SceneGeometry.collect(chosen.Map or workspace, chosen.MinPartSize or 1, rest)
+	assert(geometry.triangleCount > 0, "BounceLight found no anchored, visible parts to trace")
+	if geometry.boxedMeshes > 0 then
+		warn(`[BounceLight] {geometry.boxedMeshes} meshes are traced as boxes; run BakeMeshes to use their real shape`)
+	end
+	local threads: number = chosen.Threads or (if geometry.triangleCount < SMALL_MAP then 1 else 4)
+	local team: Team = startTeam(math.clamp(threads, 1, 16))
+	local world: BounceTracing.World = {
+		scene = RayTracer.build(geometry.corners, geometry.triangleCount, rest),
+		surfaceOf = geometry.surfaceOf,
+		surfaces = geometry.surfaces,
+	}
+
+	local low: Vector3 = chosen.Low or geometry.low
+	local high: Vector3 = chosen.High or geometry.high
+	local area: number = (high.X - low.X) * (high.Z - low.Z)
+	local wanted: number = chosen.Spacing or 24
+	local spacing: number = math.max(wanted, math.sqrt(area / math.max(chosen.MaxLights or 200, 1)))
+	local height: number = chosen.Height or math.min(spacing * 0.7, 16)
+	local range: number = math.min(spacing * REACH, MAX_RANGE)
+	-- The more lights overlap, the dimmer each one has to be
+	local scale: number = LIGHT_SCALE * strength / (1 + 0.79 * math.max(range / spacing - 1.05, 0))
+	if spacing > MAX_RANGE then
+		warn(string.format("[BounceLight] Lights are %.0f studs apart, too far to blend; light a smaller area or raise MaxLights", spacing))
+	end
+	local places: { Vector3 } = findPlaces(world.scene, geometry, low, high, spacing, height, rest)
+
+	-- Deal the probes out in turn, so busy and quiet areas are shared evenly
+	local shares: { { Vector3 } } = {}
+	for i = 1, #team.actors do
+		shares[i] = {}
+	end
+	for i, place: Vector3 in places do
+		table.insert(shares[(i - 1) % #team.actors + 1], place)
+	end
+
+	local stats: Stats = {
+		Triangles = geometry.triangleCount,
+		Lights = 0,
+		Threads = #team.actors,
+		SetupSeconds = 0,
+		UpdateSeconds = 0,
+		TracingSeconds = 0,
+		Updates = 0,
+	}
+	local lights: { { PointLight | false } } = {} -- per thread, in its probe order
+
+	if collect(team) then
+		local turn: number = nextTurn(team)
+		for i, actor: Actor in team.actors do
+			actor:SendMessage("World", world)
+			actor:SendMessage("Look", turn, shares[i])
+			RunService.Heartbeat:Wait() -- each thread gets its own copy of the map, so one at a time
+		end
+		if collect(team) then
+			for i, share: { Vector3 } in shares do
+				lights[i] = {}
+				for k, usable: boolean in team.answers[i].values do
+					lights[i][k] = if usable then makeLight(share[k], range) else false
+					stats.Lights += if usable then 1 else 0
+				end
+			end
+		end
+	end
+
+	local function update(sky: Sky): boolean
+		local began: number = os.clock()
+		local turn: number = nextTurn(team)
+		for _, actor: Actor in team.actors do
+			actor:SendMessage("Gather", turn, sky)
+		end
+		if not collect(team) then
+			return false
+		end
+		local seconds: number = 0
+		for i, list: { PointLight | false } in lights do
+			local answer: Answer = team.answers[i]
+			seconds += answer.seconds
+			for k, light: PointLight | false in list do
+				if light then
+					local red: number = answer.values[k * 3 - 2]
+					local green: number = answer.values[k * 3 - 1]
+					local blue: number = answer.values[k * 3]
+					local strongest: number = math.max(red, green, blue)
+					if strongest > 0 then
+						light.Color = Color3.new(red / strongest, green / strongest, blue / strongest)
+					end
+					light.Brightness = math.min(strongest * scale, MAX_BRIGHTNESS)
+				end
+			end
+		end
+		stats.UpdateSeconds = os.clock() - began
+		stats.TracingSeconds = seconds
+		stats.Updates += 1
+		return true
+	end
+
+	local sky: Sky = readSky()
+	update(sky)
+	stats.SetupSeconds = os.clock() - started
+
+	task.spawn(function(): ()
+		while team.running do
+			task.wait(chosen.Interval or 1.5)
+			local now: Sky = readSky()
+			if team.running and not isSameSky(sky, now) then -- a still sky costs nothing
+				sky = now
+				if not update(now) then
+					return
+				end
+			end
+		end
+	end)
+
+	local run = { Stats = stats } :: Run
+	function run.Stop(_self: Run): ()
+		team.running = false
+		team.folder:Destroy()
+		for _, list: { PointLight | false } in lights do
+			for _, light: PointLight | false in list do
+				if light and light.Parent then
+					light.Parent:Destroy()
+				end
+			end
+		end
+		table.clear(lights)
+	end
+	return run
+end
+
+return BounceLight

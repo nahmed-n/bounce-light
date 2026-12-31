@@ -1,0 +1,49 @@
+# The ray tracing engine
+
+The tracer is written in a small, restricted C++ dialect and converted to Luau by `kernelc`. That lets you test lighting maths at full speed on a PC and check the Luau gives the same answers.
+
+**You don't need any of this to use BounceLight.** It's for changing the tracer.
+
+| Folder | What's in it |
+|---|---|
+| `kernels/` | The C++: `bvh.h` is the tracer, `dialect.h` lists what kernels may use |
+| `compiler/` | `kernelc.py` and its tests |
+| `generated/` | The Luau it writes |
+| `studio-tests/` | Modules that run the tests in Studio |
+| `tests/` | C++ programs that check Studio's results |
+
+## Changing the tracer
+
+You need Python 3 and [LLVM](https://releases.llvm.org/), which includes Clang.
+
+```powershell
+python compiler\kernelc.py kernels\bvh.h -o generated\Bvh.luau
+```
+
+Then copy `generated/Bvh.luau` over `src/Bvh.luau`. Edit the C++, never the generated file.
+
+## What the compiler accepts
+
+- `float`, `int`, `vec3`, `bool`, `constexpr` values, and structs of `float`, `int` and `vec3`.
+- `if`, `while`, `for`, `break`, `continue`, `return`, and calls to functions defined above.
+- `View<T>` for arrays the caller owns, and small fixed-size local arrays. A local array is one shared buffer, so kernels must never yield.
+- `divideDown(a, b)` for whole-number division, because C++ and Luau round differently.
+
+Anything else stops with the file, line and reason. Maths is never reordered.
+
+## Testing
+
+```powershell
+python compiler\test_kernelc.py
+```
+
+To compare Luau with C++:
+
+1. Run `build.bat`, which needs Microsoft's C++ Build Tools. Keep the folder path short.
+2. In Studio, make a folder in `ServerStorage` holding `BvhTest`, `KernelTest`, `Intersect` (all from `studio-tests/`) and a folder called `Generated` with `Bvh` from `generated/`.
+3. Run `require(...BvhTest)()` and save the text it returns to a file. It's about a million characters, so print it in pieces of 800.
+4. Run `out\compare_bvh.exe <file>`.
+
+Last result: the same triangle on all 100,000 rays, at most 0.00003 studs apart, and no wrong answers on 10,000 rays checked against every triangle.
+
+`KernelTest` and `out\compare.exe` do the same for the three small kernels in `intersect.h`.

@@ -1,0 +1,124 @@
+# BounceLight
+
+**Bounced light for Roblox.** In real life, light doesn't stop at the first thing it hits. A red wall tints the floor, a neon sign colours the street, and shade is lit by the sunny ground beside it. Roblox draws the sun, sky and shadows, but not these bounces. BounceLight adds them.
+
+It ray traces your map on the server and shows the result with ordinary `PointLight`s, so players' devices do no ray tracing.
+
+![A neon sign and plain floor, without and with BounceLight](docs/compare-neon.jpg)
+
+Both pictures are the same plain blocks with a new place's lighting settings. Nothing was added by hand.
+
+## Why use it?
+
+**1. Your neon actually lights things.** With Roblox alone, a floor in front of a bright cyan sign measured the same grey at every distance. With BounceLight it looks twice as blue next to the sign and fades with distance.
+
+![Graph of how blue the floor looks by distance from the sign](docs/chart-neon.svg)
+
+**2. Shade stops looking dead.** Under a roof beside sunny ground, surfaces came out 2.2 to 2.8 times brighter, without raising the ambient light everywhere else.
+
+![Bar chart of brightness in the shade](docs/chart-shade.svg)
+
+**3. Colours belong together.** Walls and floors pick up each other's colour, which helps objects look like they share a space. In full sun this is subtle.
+
+**4. You don't place the lights.** BounceLight works out where they go, what colour they are and how bright, then follows your day and night cycle.
+
+**5. It's cheap for players.** In a scene of 901 blocks, 89 lights added about 0.7 ms of graphics time to a 16.7 ms frame.
+
+![Bar chart of graphics time per frame](docs/chart-cost.svg)
+
+| | Roblox alone | With BounceLight |
+|---|---|---|
+| Sun, sky, shadows, reflections | Yes | Yes, still done by Roblox |
+| Coloured walls tint nearby surfaces | No | Yes |
+| Neon lights its surroundings | No | Yes |
+| Shade lit by nearby sunny ground | No | Yes |
+| Follows the time of day | Sun and sky only | Bounced light too |
+| Extra graphics time | None | About 0.7 ms for 89 lights |
+| Extra server work and memory | None | Some |
+
+All the tables, graphs and methods are in the [full comparison](docs/COMPARISON.md).
+
+## When not to use it
+
+- **To get more FPS.** It improves how a game looks and costs a little speed.
+- **If you need exact lighting.** It's an approximation. Next to a coloured wall the tint is weaker than real physics, and neon light spreads too far.
+- **If your map is mostly Terrain or moving parts.** It can't see either.
+- **If you want a flat, cartoon look.** Roblox's own lighting already does that well.
+
+> **Early version.** Tested in Studio on one PC. Not yet measured on live servers or phones.
+
+## Quick start
+
+1. Download [`BounceLight.rbxm`](BounceLight.rbxm) and drag it into `ServerScriptService` in Studio.
+2. If your map uses meshes, run this once in Studio's command bar with the game stopped:
+
+   ```lua
+   require(game.ServerScriptService.BounceLight.BakeMeshes)(workspace)
+   ```
+
+3. Add a `Script` to `ServerScriptService`:
+
+   ```lua
+   local BounceLight = require(game.ServerScriptService.BounceLight)
+
+   BounceLight.start({ Map = workspace.Map })
+   ```
+
+The [integration guide](docs/INTEGRATION.md) covers day and night cycles, custom skies, maps that change, tuning the look, and using the ray tracer in your own lighting system.
+
+Using Rojo? The project file is [`default.project.json`](default.project.json).
+
+## Small to large games
+
+| Your map | Suggested options |
+|---|---|
+| A room or small arena | `{ Map = workspace.Map, Spacing = 14 }` |
+| Up to about 340 studs across | `{ Map = workspace.Map }` |
+| Bigger than that | Light only where players go, with `Low` and `High`, or raise `MaxLights` |
+| Millions of triangles | Raise `MinPartSize` to skip small details, and use fewer `Threads` to save memory |
+
+Lights reach 60 studs at most. They blend best when spacing is 24 or less, and BounceLight warns you if they're too far apart to blend at all.
+
+## Options
+
+| Option | Default | What it does |
+|---|---|---|
+| `Map` | `workspace` | What to trace |
+| `Low`, `High` | The whole map | Corners of the area to light |
+| `Spacing` | 24 | Studs between lights |
+| `Height` | 0.7 x spacing, up to 16 | Studs above the ground |
+| `MaxLights` | 200 | Spacing grows to stay under this |
+| `Strength` | 1 | Brightness; 0.5 is half |
+| `Threads` | 4, or 1 for tiny maps | Each keeps its own copy of the map |
+| `MinPartSize` | 1 | Parts smaller than this, in studs, are skipped |
+| `Interval` | 1.5 | Seconds between checks for a changed sky |
+| `Sky` | Read from `Lighting` | A function returning your own sun and sky |
+
+`start` returns a run with `Stats` (triangles, lights, timings) and `:Stop()`, which removes everything.
+
+If the sun and sky stay still, the light is worked out once and the server does no more work.
+
+## What it doesn't do
+
+- **Terrain isn't traced**, so it neither reflects nor blocks this light.
+- **Moving parts aren't seen.** The map is read once, when it starts. Unanchored parts are skipped.
+- **Balls, cylinders, wedges and unions are traced as boxes.** So are meshes you haven't baked.
+- **You can only bake meshes you or the game's owner own.**
+- **Lights don't cast shadows**, so a little light can leak through thin walls.
+- **Colours only**: textures on parts are ignored.
+
+Tag anything with `BounceLightIgnore` to leave it out.
+
+## How it works
+
+Probes are placed over the map in a grid. Each sends out 128 rays once and remembers the surfaces it sees. As the sun moves, only shadow rays from those surfaces are traced again, then each probe's average light becomes a `PointLight`'s colour and brightness.
+
+The ray tracer is written in C++ and turned into strict, typed Luau by a small compiler in [`engine/`](engine/README.md). Both versions are tested against each other on the same 100,000 rays.
+
+## Contributing
+
+Useful things to help with: timings from live servers and phones, terrain support, real shapes for balls and wedges, and lightmaps. Please include numbers from before and after with any speed change.
+
+## Licence
+
+[MIT](LICENSE)

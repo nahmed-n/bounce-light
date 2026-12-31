@@ -1,0 +1,213 @@
+// The ray tracer: a tree of boxes over triangles, so a ray only tests the few
+// triangles near its path. The caller owns every array.
+#pragma once
+#include "dialect.h"
+
+constexpr float TINY = 1e-9f;
+constexpr float THIRD = 1.0f / 3.0f;
+constexpr int LEAF_SIZE = 4;
+
+struct Node {
+    vec3 low;
+    vec3 high;
+    int first; // first child, or first triangle in a leaf
+    int count; // triangles in a leaf; 0 for a branch
+};
+
+struct Triangle {
+    vec3 corner;
+    vec3 edge1;
+    vec3 edge2;
+};
+
+struct Hit {
+    float distance; // in lengths of the direction
+    int triangle;   // in tree order; -1 for a miss
+};
+
+struct Job { // part of the tree still to build
+    int node;
+    int first;
+    int count;
+};
+
+struct Progress {
+    int waiting;   // jobs still to do
+    int nodeCount; // nodes made so far
+};
+
+HELPER float inverse(float d) { return 1.0f / (absf(d) < TINY ? TINY : d); }
+
+HELPER float along(vec3 v, int axis) { return axis == 0 ? v.x : (axis == 1 ? v.y : v.z); }
+
+// Distance at which a ray enters a box, if that is within the limit
+HELPER float enterBox(vec3 origin, vec3 inverseDir, vec3 low, vec3 high, float limit) {
+    vec3 a = (low - origin) * inverseDir;
+    vec3 b = (high - origin) * inverseDir;
+    vec3 enter = min3(a, b);
+    vec3 leave = max3(a, b);
+    float nearest = maxf(maxf(enter.x, enter.y), maxf(enter.z, 0));
+    float farthest = minf(minf(leave.x, leave.y), minf(leave.z, limit));
+    return nearest <= farthest ? nearest : MISS;
+}
+
+// Building happens in steps, so a big map can be spread over many frames:
+// prepare every triangle, begin, buildSome until nothing is waiting, then pack.
+// corners holds three points per triangle; centres is working space, one per
+// triangle; order ends up as tree order -> input triangle.
+KERNEL void prepare(View<vec3> corners, View<vec3> centres, View<int> order, int from, int to) {
+    for (int i = from; i < to; i++) {
+        order[i] = i;
+        centres[i] = (corners[i * 3] + corners[i * 3 + 1] + corners[i * 3 + 2]) * THIRD;
+    }
+}
+
+KERNEL Progress begin(View<Job> jobs, int triangleCount) {
+    jobs[0] = Job{0, 0, triangleCount};
+    return Progress{1, 1};
+}
+
+// Works until about this many triangles have been handled. nodes needs room for
+// two per triangle, and jobs for 128.
+KERNEL Progress buildSome(View<vec3> corners, View<vec3> centres, View<int> order, View<Node> nodes, View<Job> jobs,
+                          int waiting, int nodeCount, int budget) {
+    int handled = 0;
+    while (waiting > 0 && handled < budget) {
+        waiting--;
+        Job job = jobs[waiting];
+        handled += job.count;
+        int end = job.first + job.count;
+        vec3 low = {MISS, MISS, MISS};
+        vec3 high = {-MISS, -MISS, -MISS};
+        vec3 centreLow = low;
+        vec3 centreHigh = high;
+        for (int i = job.first; i < end; i++) {
+            int triangle = order[i];
+            vec3 a = corners[triangle * 3];
+            vec3 b = corners[triangle * 3 + 1];
+            vec3 c = corners[triangle * 3 + 2];
+            vec3 centre = centres[triangle];
+            low = min3(min3(low, a), min3(b, c));
+            high = max3(max3(high, a), max3(b, c));
+            centreLow = min3(centreLow, centre);
+            centreHigh = max3(centreHigh, centre);
+        }
+        if (job.count <= LEAF_SIZE) {
+            nodes[job.node] = Node{low, high, job.first, job.count};
+            continue;
+        }
+
+        // Split the longest side of the box around the triangle centres in half
+        vec3 size = centreHigh - centreLow;
+        int axis = 0;
+        if (size.y > size.x) axis = 1;
+        if (size.z > along(size, axis)) axis = 2;
+        float middle = (along(centreLow, axis) + along(centreHigh, axis)) * 0.5f;
+        int left = job.first;
+        int right = end - 1;
+        while (left <= right) {
+            int triangle = order[left];
+            if (along(centres[triangle], axis) < middle) {
+                left++;
+            } else {
+                order[left] = order[right];
+                order[right] = triangle;
+                right--;
+            }
+        }
+        int leftCount = left - job.first;
+        if (leftCount == 0 || leftCount == job.count) leftCount = divideDown(job.count, 2); // all in one spot
+
+        nodes[job.node] = Node{low, high, nodeCount, 0};
+        jobs[waiting] = Job{nodeCount + 1, job.first + leftCount, job.count - leftCount};
+        jobs[waiting + 1] = Job{nodeCount, job.first, leftCount};
+        waiting += 2;
+        nodeCount += 2;
+    }
+    return Progress{waiting, nodeCount};
+}
+
+// Copies the triangles into tree order, ready for tracing
+KERNEL void pack(View<vec3> corners, View<int> order, View<Triangle> triangles, int start, int end) {
+    for (int i = start; i < end; i++) {
+        int from = order[i] * 3;
+        vec3 corner = corners[from];
+        triangles[i] = Triangle{corner, corners[from + 1] - corner, corners[from + 2] - corner};
+    }
+}
+
+// Follows one ray to the nearest triangle, either side. With anyHit it stops at
+// the first thing in the way, which is all a shadow needs. The tree can't be empty.
+KERNEL Hit trace(View<Node> nodes, View<Triangle> triangles, vec3 origin, vec3 direction, float maxDistance, bool anyHit) {
+    vec3 inverseDir = {inverse(direction.x), inverse(direction.y), inverse(direction.z)};
+    float best = maxDistance;
+    int bestTriangle = -1;
+    if (enterBox(origin, inverseDir, nodes[0].low, nodes[0].high, best) == MISS) return Hit{MISS, -1};
+
+    int stack[128];
+    int depth = 0;
+    int current = 0;
+    while (true) {
+        int first = nodes[current].first;
+        int count = nodes[current].count;
+        bool goBack = true;
+        if (count > 0) {
+            // Leaf: Moller-Trumbore test against each triangle
+            for (int i = first; i < first + count; i++) {
+                Triangle triangle = triangles[i];
+                vec3 p = cross(direction, triangle.edge2);
+                float det = dot(triangle.edge1, p);
+                if (absf(det) <= TINY) continue;
+                float inverseDet = 1.0f / det;
+                vec3 s = origin - triangle.corner;
+                float u = dot(s, p) * inverseDet;
+                if (u < 0 || u > 1) continue;
+                vec3 q = cross(s, triangle.edge1);
+                float v = dot(direction, q) * inverseDet;
+                if (v < 0 || u + v > 1) continue;
+                float distance = dot(triangle.edge2, q) * inverseDet;
+                if (distance > 0 && distance < best) {
+                    best = distance;
+                    bestTriangle = i;
+                    if (anyHit) return Hit{best, bestTriangle};
+                }
+            }
+        } else {
+            // Branch: go to the nearer child, keep the other for later
+            int nearChild = first;
+            int farChild = first + 1;
+            float nearDistance = enterBox(origin, inverseDir, nodes[first].low, nodes[first].high, best);
+            float farDistance = enterBox(origin, inverseDir, nodes[first + 1].low, nodes[first + 1].high, best);
+            if (farDistance < nearDistance) {
+                nearChild = first + 1;
+                farChild = first;
+                float swap = nearDistance;
+                nearDistance = farDistance;
+                farDistance = swap;
+            }
+            if (nearDistance < MISS) {
+                current = nearChild;
+                goBack = false;
+                if (farDistance < MISS) {
+                    stack[depth] = farChild;
+                    depth++;
+                }
+            }
+        }
+        if (goBack) {
+            if (depth == 0) break;
+            depth--;
+            current = stack[depth];
+        }
+    }
+    if (bestTriangle < 0) return Hit{MISS, -1};
+    return Hit{best, bestTriangle};
+}
+
+// The direction a triangle faces, with length 1
+KERNEL vec3 normal(View<Triangle> triangles, int triangle) {
+    vec3 facing = cross(triangles[triangle].edge1, triangles[triangle].edge2);
+    float length = squareRoot(dot(facing, facing));
+    if (length < TINY) return vec3{0, 1, 0};
+    return facing * (1.0f / length);
+}
