@@ -58,7 +58,8 @@ type Team = {
 local PATIENCE: number = 30 -- seconds to wait for a thread before giving up on it
 local LIGHT_SCALE: number = 1.8
 local MAX_BRIGHTNESS: number = 0.8
-local MAX_RANGE: number = 60 -- the most a PointLight allows
+local MAX_RANGE: number = 60 -- the most a PointLight allows; lights further apart than this can't blend
+local RANGE_CAP: number = 60 -- the most we use; lower is cheaper but overlaps less
 local REACH: number = 2.6 -- light range as a multiple of spacing; less leaves visible circles
 local SMALL_MAP: number = 5000 -- triangles; one thread is plenty below this
 local SETUP_SLICE: number = 0.008 -- seconds of setup work before letting a frame through
@@ -249,7 +250,7 @@ function BounceLight.start(options: Options?): Run
 	local wanted: number = chosen.Spacing or 24
 	local spacing: number = math.max(wanted, math.sqrt(area / math.max(chosen.MaxLights or 200, 1)))
 	local height: number = chosen.Height or math.min(spacing * 0.7, 16)
-	local range: number = math.min(spacing * REACH, MAX_RANGE)
+	local range: number = math.min(spacing * REACH, RANGE_CAP)
 	-- The more lights overlap, the dimmer each one has to be
 	local scale: number = LIGHT_SCALE * strength / (1 + 0.79 * math.max(range / spacing - 1.05, 0))
 	if spacing > MAX_RANGE then
