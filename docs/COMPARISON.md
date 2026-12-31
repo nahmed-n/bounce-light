@@ -138,3 +138,18 @@ Placing lights by hand is still the best choice for a few special spots. The two
 - Pixel values were turned from sRGB into linear light, then averaged over several points. Roblox also adjusts colours for the screen, so these compare what players see, not exact light levels.
 - "Calculated" is a small path tracer following up to 4 bounces of sunlight, or 3 for neon. It uses the same shapes and colours. For the red wall, its tint was applied to Roblox's own floor colour.
 - The script and numbers are in [`method/`](method/). The original screenshots aren't included.
+
+## With `FullBounces`
+
+Everything above uses the default, one bounce. The [`FullBounces`](INTEGRATION.md) option follows light further and checks which surfaces can see the sky.
+
+![A neon room at night and a closed room by day, with one bounce and with FullBounces](full-bounces.png)
+
+| Room in a test building | Overall brightness | What changes |
+|---|---|---|
+| Neon sign at night | 17% darker | The sign's colour spreads further, with less grey |
+| Closed room, day | 22% darker | Darker corners, fewer light spots on the ceiling |
+| Lit only through a doorway | 12% darker | A little darker |
+| With a window | 2% darker | Hard to spot |
+
+In a simulation of streets, halls and rooms, the light at each point was off by about 13% on average, against 59 to 66% with one bounce, after giving each its best overall brightness. **The difference on screen is much smaller**, because Roblox's own lighting is added on top. A closed room isn't black, because these lights shine through walls. The simulation is in [`engine/`](../engine/README.md).
