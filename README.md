@@ -84,7 +84,7 @@ It is separate from the bounced light, so use either or both. You need to tag an
 
 - **To get more FPS.** It improves how a game looks and costs a little speed.
 - **If you need exact lighting.** It's an approximation. Next to a coloured wall the tint is weaker than real physics, and neon light spreads too far.
-- **If your map is mostly Terrain or moving parts.** It can't see either.
+- **If your map is mostly Terrain or moving parts.** It can't see Terrain, and only follows a few moving parts.
 - **If you want a flat, cartoon look.** Roblox's own lighting already does that well.
 
 > **Early version.** Tested in Studio on one PC. Not yet measured on live servers or phones.
@@ -144,7 +144,7 @@ If the sun and sky stay still, the light is worked out once and the server does 
 ## What it doesn't do
 
 - **Terrain isn't traced**, so it neither reflects nor blocks this light.
-- **Moving parts aren't seen.** The map is read once, when it starts. Unanchored parts are skipped.
+- **Moving parts are only seen if you tag them.** The map is read once, when it starts, and unanchored parts are skipped. Tag doors and such with `BounceLightMoving`, and [the light follows them](docs/INTEGRATION.md#doors-and-other-moving-parts).
 - **Balls, cylinders, wedges and unions are traced as boxes.** So are meshes you haven't baked.
 - **You can only bake meshes you or the game's owner own.**
 - **Lights don't cast shadows**, so some light leaks through walls and floors.

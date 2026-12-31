@@ -51,6 +51,8 @@ export type Stats = {
 	UpdateSeconds: number, -- the last update, from start to finish
 	TracingSeconds: number, -- the last update, added up over the threads
 	Updates: number,
+	MoveSeconds: number, -- the last time a moving part changed the light, from start to finish
+	Moves: number,
 }
 
 export type Run = {
@@ -64,7 +66,10 @@ type Place = {
 	gain: number, -- brightness for the light arriving there
 }
 
-type Answer = { seconds: number, values: { any } }
+type Answer = { seconds: number, values: any }
+
+-- A moving part as the lights last saw it
+type Pose = { frame: CFrame, size: Vector3, colour: Color3, material: Enum.Material }
 
 type Team = {
 	folder: Folder,
@@ -88,6 +93,9 @@ local FADE_START: number = 0.864 -- share of its range a PointLight lights fully
 local FADE_POWER: number = 0.842 -- how the light it adds to the floor grows with that
 local SMALL_MAP: number = 5000 -- triangles; one thread is plenty below this
 local BOUNCES: number = 4 -- extra bounces with FullBounces; more add almost nothing
+local TRACING_SLICE: number = 0.008 -- seconds of tracing a frame, shared by the threads
+local LEAST_SLICE: number = 0.002 -- but at least this much for each
+local MOVE_CHECK: number = 0.1 -- seconds between checks for moving parts
 local SETUP_SLICE: number = 0.008 -- seconds of setup work before letting a frame through
 
 local SUNLIGHT: Color3 = Color3.fromRGB(255, 240, 214)
@@ -157,7 +165,7 @@ local function startTeam(threads: number): Team
 
 	local results: BindableEvent = Instance.new("BindableEvent")
 	results.Name = "Results"
-	results.Event:Connect(function(worker: number, turn: number, seconds: number, values: { any }): ()
+	results.Event:Connect(function(worker: number, turn: number, seconds: number, values: any): ()
 		if turn == team.turn then -- anything else is a late answer to an old question
 			team.answers[worker] = { seconds = seconds, values = values }
 		end
@@ -168,6 +176,7 @@ local function startTeam(threads: number): Team
 		local actor: Actor = Instance.new("Actor")
 		actor.Name = "Thread" .. i
 		actor:SetAttribute("Worker", i)
+		actor:SetAttribute("Budget", math.max(TRACING_SLICE / threads, LEAST_SLICE))
 		local code: Script = script.LightWorker:Clone()
 		code.Enabled = true
 		code.Parent = actor
@@ -298,6 +307,24 @@ local function makeLight(position: Vector3, range: number): PointLight
 	return light
 end
 
+local function isSamePose(a: Pose, b: Pose): boolean
+	return (a.frame.Position - b.frame.Position).Magnitude < 0.05
+		and a.frame.LookVector:Dot(b.frame.LookVector) > 0.99999
+		and a.frame.UpVector:Dot(b.frame.UpVector) > 0.99999
+		and (a.size - b.size).Magnitude < 0.05
+		and a.colour == b.colour
+		and a.material == b.material
+end
+
+-- Adds the corners of an upright box around a part
+local function addBox(boxes: { Vector3 }, pose: Pose): ()
+	local right: Vector3, up: Vector3, look: Vector3 = pose.frame.RightVector, pose.frame.UpVector, pose.frame.LookVector
+	local half: Vector3 = (right:Abs() * pose.size.X + up:Abs() * pose.size.Y + look:Abs() * pose.size.Z) / 2
+		+ Vector3.one * 0.1
+	table.insert(boxes, pose.frame.Position - half)
+	table.insert(boxes, pose.frame.Position + half)
+end
+
 local BounceLight = {}
 
 -- Reads the map, places the lights and keeps them in step with the sky.
@@ -317,8 +344,8 @@ function BounceLight.start(options: Options?): Run
 		end
 	end
 
-	local geometry: SceneGeometry.Geometry =
-		SceneGeometry.collect(chosen.Map or workspace, chosen.MinPartSize or 1, rest)
+	local map: Instance = chosen.Map or workspace
+	local geometry: SceneGeometry.Geometry = SceneGeometry.collect(map, chosen.MinPartSize or 1, rest)
 	assert(geometry.triangleCount > 0, "BounceLight found no anchored, visible parts to trace")
 	if geometry.boxedMeshes > 0 then
 		warn(`[BounceLight] {geometry.boxedMeshes} meshes are traced as boxes; run BakeMeshes to use their real shape`)
@@ -330,6 +357,47 @@ function BounceLight.start(options: Options?): Run
 		surfaceOf = geometry.surfaceOf,
 		surfaces = geometry.surfaces,
 	}
+
+	local poses: { [BasePart]: Pose } = {}
+
+	-- Looks at the moving parts again. Returns boxes around those that changed, as
+	-- they were and as they are, and the parts' new triangles; or nil if none did.
+	local function readMoving(): ({ Vector3 }?, BounceTracing.Solid?)
+		local parts: { BasePart } = SceneGeometry.movingParts(map)
+		local boxes: { Vector3 } = {}
+		local now: { [BasePart]: Pose } = {}
+		for _, part: BasePart in parts do
+			local pose: Pose = { frame = part.CFrame, size = part.Size, colour = part.Color, material = part.Material }
+			local before: Pose? = poses[part]
+			if before and isSamePose(before, pose) then
+				now[part] = before
+			else
+				now[part] = pose
+				addBox(boxes, pose)
+				if before then
+					addBox(boxes, before)
+				end
+			end
+		end
+		for part: BasePart, before: Pose in poses do
+			if not now[part] then
+				addBox(boxes, before)
+			end
+		end
+		if #boxes == 0 then
+			return nil, nil
+		end
+		poses = now
+		local function noRest(): () end
+		local shape: SceneGeometry.Geometry = SceneGeometry.triangles(parts, noRest)
+		return boxes, {
+			scene = RayTracer.build(shape.corners, shape.triangleCount, noRest),
+			surfaceOf = shape.surfaceOf,
+			surfaces = shape.surfaces,
+		}
+	end
+	local _, moving: BounceTracing.Solid? = readMoving()
+	world.moving = moving
 
 	local low: Vector3 = chosen.Low or geometry.low
 	local high: Vector3 = chosen.High or geometry.high
@@ -380,6 +448,8 @@ function BounceLight.start(options: Options?): Run
 		UpdateSeconds = 0,
 		TracingSeconds = 0,
 		Updates = 0,
+		MoveSeconds = 0,
+		Moves = 0,
 	}
 	local lights: { { PointLight | false } } = {} -- per thread, in its probe order
 	local fullBounces: boolean = chosen.FullBounces ~= false
@@ -454,23 +524,13 @@ function BounceLight.start(options: Options?): Run
 		end
 	end
 
-	local function update(sky: Sky): boolean
-		local began: number = os.clock()
-		local turn: number = nextTurn(team)
-		for _, actor: Actor in team.actors do
-			actor:SendMessage("Gather", turn, sky)
-		end
-		if not collect(team) then
-			return false
-		end
-		local seconds: number = 0
+	-- Sets the lights, from the light each thread found at its probes
+	local function show(arrived: { { number } }): ()
 		local values: { number } = {} -- red, green and blue of every light in turn
 		for i, list: { PointLight | false } in lights do
-			local answer: Answer = team.answers[i]
-			seconds += answer.seconds
 			for k, light: PointLight | false in list do
 				if light then
-					table.move(answer.values, k * 3 - 2, k * 3, #values + 1, values)
+					table.move(arrived[i], k * 3 - 2, k * 3, #values + 1, values)
 				end
 			end
 		end
@@ -491,9 +551,65 @@ function BounceLight.start(options: Options?): Run
 				end
 			end
 		end
+	end
+
+	local function update(sky: Sky): boolean
+		local began: number = os.clock()
+		local turn: number = nextTurn(team)
+		for _, actor: Actor in team.actors do
+			actor:SendMessage("Gather", turn, sky)
+		end
+		if not collect(team) then
+			return false
+		end
+		local seconds: number = 0
+		local arrived: { { number } } = {}
+		for i, answer: Answer in team.answers do
+			seconds += answer.seconds
+			arrived[i] = answer.values
+		end
+		show(arrived)
 		stats.UpdateSeconds = os.clock() - began
 		stats.TracingSeconds = seconds
 		stats.Updates += 1
+		return true
+	end
+
+	-- Follows moving parts, if any have changed
+	local function move(sky: Sky): boolean
+		local began: number = os.clock()
+		local boxes: { Vector3 }?, solid: BounceTracing.Solid? = readMoving()
+		if not boxes then
+			return true
+		end
+		local turn: number = nextTurn(team)
+		for _, actor: Actor in team.actors do
+			actor:SendMessage("Move", turn, solid, boxes, sky)
+		end
+		if not collect(team) then
+			return false
+		end
+		local arrived: { { number } } = {}
+		local first: number = 0 -- lights in the threads before this one
+		for i, list: { PointLight | false } in lights do
+			local values: any = team.answers[i].values
+			arrived[i] = values.light
+			local numbers: { number } = {} -- probe -> light
+			local count: number = 0
+			for k, light: PointLight | false in list do
+				count += if light then 1 else 0
+				numbers[k] = first + count
+			end
+			if links then
+				for _, change: { index: number, list: { number } } in values.relinked do
+					links[numbers[change.index]] = change.list
+				end
+			end
+			first += count
+		end
+		show(arrived)
+		stats.MoveSeconds = os.clock() - began
+		stats.Moves += 1
 		return true
 	end
 
@@ -502,13 +618,21 @@ function BounceLight.start(options: Options?): Run
 	stats.SetupSeconds = os.clock() - started
 
 	task.spawn(function(): ()
+		local interval: number = chosen.Interval or 1.5
+		local checked: number = os.clock()
 		while team.running do
-			task.wait(chosen.Interval or 1.5)
-			local now: Sky = readSky()
-			if team.running and not isSameSky(sky, now) then -- a still sky costs nothing
-				sky = now
-				if not update(now) then
-					return
+			task.wait(math.min(interval, MOVE_CHECK))
+			if not team.running or not move(sky) then
+				return
+			end
+			if os.clock() - checked >= interval then
+				checked = os.clock()
+				local now: Sky = readSky()
+				if not isSameSky(sky, now) then -- a still sky costs nothing
+					sky = now
+					if not update(now) then
+						return
+					end
 				end
 			end
 		end
@@ -806,10 +930,14 @@ end
 local RayTracer = require(script.Parent.RayTracer)
 local SceneGeometry = require(script.Parent.SceneGeometry)
 
-export type World = {
+export type Solid = {
 	scene: RayTracer.Scene,
 	surfaceOf: buffer, -- input triangle -> index in surfaces (u16)
 	surfaces: { SceneGeometry.Surface },
+}
+
+export type World = Solid & {
+	moving: Solid?, -- doors and such, apart from the rest so that they can change
 }
 
 export type Sky = {
@@ -825,6 +953,9 @@ export type Probe = {
 	samples: buffer, -- per surface seen: point, normal, reflected colour, glow colour (f32)
 	sampleCount: number,
 	sky: buffer?, -- share of the sky each surface sees (f32); nil assumes nothing hides it
+	-- Only when something can move:
+	still: buffer?, -- per ray, what it hits when nothing is in the way: distance (f64), triangle (i32)
+	reach: buffer?, -- per ray, how far it gets (f32)
 }
 
 -- Where the usable probes are, for borrowing light between them
@@ -843,6 +974,7 @@ local RAYS_PER_PROBE: number = 128
 local MAX_DISTANCE: number = 700
 local SURFACE_GAP: number = 0.05
 local SAMPLE_BYTES: number = 48
+local STILL_BYTES: number = 12
 
 -- Evenly spread directions, the same for every probe so nothing flickers
 local function sphereDirection(index: number): (number, number, number)
@@ -867,26 +999,102 @@ local function around(nx: number, ny: number, nz: number, u: number, v: number):
 	return sx * p + tx * q + nx * out, sy * p + ty * q + ny * out, sz * p + tz * q + nz * out
 end
 
+-- Which way surface i of a probe looks for the sky: spread evenly, and the same every time
+local function skyDirection(i: number, nx: number, ny: number, nz: number): (number, number, number)
+	return around(nx, ny, nz, (i + 0.5) * 0.7548776662466927 % 1, (i + 0.5) * 0.5698402909980532 % 1)
+end
+
 local BounceTracing = { RAYS_PER_PROBE = RAYS_PER_PROBE }
 
+-- Whether anything is in the way of a ray
+local function isBlocked(
+	world: World,
+	x: number,
+	y: number,
+	z: number,
+	dx: number,
+	dy: number,
+	dz: number,
+	distance: number
+): boolean
+	local _, blocker: number = RayTracer.trace(world.scene, x, y, z, dx, dy, dz, distance, true)
+	local moving: Solid? = world.moving
+	if blocker < 0 and moving then
+		_, blocker = RayTracer.trace(moving.scene, x, y, z, dx, dy, dz, distance, true)
+	end
+	return blocker >= 0
+end
+
+-- Whether a ray passes through any of some boxes: low corner, high corner, low, ...
+local function crosses(
+	boxes: { Vector3 },
+	x: number,
+	y: number,
+	z: number,
+	dx: number,
+	dy: number,
+	dz: number,
+	distance: number
+): boolean
+	for i = 1, #boxes, 2 do
+		local low: Vector3, high: Vector3 = boxes[i], boxes[i + 1]
+		local ax: number, bx: number = (low.X - x) / dx, (high.X - x) / dx
+		local ay: number, by: number = (low.Y - y) / dy, (high.Y - y) / dy
+		local az: number, bz: number = (low.Z - z) / dz, (high.Z - z) / dz
+		local enter: number = math.max(math.min(ax, bx), math.min(ay, by), math.min(az, bz), 0)
+		local leave: number = math.min(math.max(ax, bx), math.max(ay, by), math.max(az, bz), distance)
+		if not (enter > leave) then -- this way round, so an odd case counts as a yes
+			return true
+		end
+	end
+	return false
+end
+
 -- Records what a probe can see; nil if it is stuck inside something. checkSky
--- also finds which of the surfaces it sees are under open sky.
-function BounceTracing.look(world: World, x: number, y: number, z: number, checkSky: boolean?): Probe?
+-- also finds which of the surfaces it sees are under open sky. Give it the old
+-- probe when only moving parts have changed.
+function BounceTracing.look(world: World, x: number, y: number, z: number, checkSky: boolean?, old: Probe?): Probe?
 	local scene: RayTracer.Scene = world.scene
 	local samples: buffer = buffer.create(RAYS_PER_PROBE * SAMPLE_BYTES)
 	local count: number = 0
 	local insideHits: number = 0
+	local stillInside: number = 0 -- the same, leaving out moving parts
+	local moving: Solid? = world.moving
+	local known: buffer? = if old then old.still else nil
+	local still: buffer? = known or (if moving then buffer.create(RAYS_PER_PROBE * STILL_BYTES) else nil)
+	local reach: buffer? = if moving then buffer.create(RAYS_PER_PROBE * 4) else nil
 	for ray = 0, RAYS_PER_PROBE - 1 do
 		local dx: number, dy: number, dz: number = sphereDirection(ray)
-		local distance: number, triangle: number = RayTracer.trace(scene, x, y, z, dx, dy, dz, MAX_DISTANCE, false)
+		local distance: number, triangle: number = 0, 0
+		if known then
+			distance, triangle = buffer.readf64(known, ray * STILL_BYTES), buffer.readi32(known, ray * STILL_BYTES + 8)
+		else
+			distance, triangle = RayTracer.trace(scene, x, y, z, dx, dy, dz, MAX_DISTANCE, false)
+		end
+		local hit: Solid = world
+		if moving and still and reach then
+			buffer.writef64(still, ray * STILL_BYTES, distance)
+			buffer.writei32(still, ray * STILL_BYTES + 8, triangle)
+			local nearer: number, movingTriangle: number =
+				RayTracer.trace(moving.scene, x, y, z, dx, dy, dz, math.min(distance, MAX_DISTANCE), false)
+			if movingTriangle >= 0 then
+				if triangle >= 0 then
+					local nx: number, ny: number, nz: number = RayTracer.normal(scene, triangle)
+					stillInside += if nx * dx + ny * dy + nz * dz > 0 then 1 else 0
+				end
+				distance, triangle, hit = nearer, movingTriangle, moving
+			end
+			buffer.writef32(reach, ray * 4, math.min(distance, MAX_DISTANCE))
+		end
 		if triangle >= 0 then
-			local nx: number, ny: number, nz: number = RayTracer.normal(scene, triangle)
+			local nx: number, ny: number, nz: number = RayTracer.normal(hit.scene, triangle)
 			if nx * dx + ny * dy + nz * dz > 0 then
 				insideHits += 1
+				stillInside += if hit == world then 1 else 0
 				nx, ny, nz = -nx, -ny, -nz
 			end
-			local source: number = RayTracer.sourceTriangle(scene, triangle)
-			local surface: SceneGeometry.Surface = world.surfaces[buffer.readu16(world.surfaceOf, source * 2)]
+			local source: number = RayTracer.sourceTriangle(hit.scene, triangle)
+			local surface: SceneGeometry.Surface = hit.surfaces[buffer.readu16(hit.surfaceOf, source * 2)]
 			local glow: number = if surface.glows then 1 else 0
 			local at: number = count * SAMPLE_BYTES
 			buffer.writef32(samples, at, x + dx * distance + nx * SURFACE_GAP)
@@ -904,44 +1112,43 @@ function BounceTracing.look(world: World, x: number, y: number, z: number, check
 			count += 1
 		end
 	end
-	if insideHits > RAYS_PER_PROBE / 3 then
+	if stillInside > RAYS_PER_PROBE / 3 then
 		return nil
+	elseif insideHits > RAYS_PER_PROBE / 3 then
+		count = 0 -- something moved over it, so it stays dark until that moves away
 	end
 	if not checkSky then
-		return { samples = samples, sampleCount = count }
+		return { samples = samples, sampleCount = count, still = still, reach = reach }
 	end
 	-- One ray each is enough, because a probe averages up to 128 surfaces
 	local sky: buffer = buffer.create(RAYS_PER_PROBE * 4)
 	for i = 0, count - 1 do
 		local at: number = i * SAMPLE_BYTES
-		local dx: number, dy: number, dz: number = around(
+		local dx: number, dy: number, dz: number = skyDirection(
+			i,
 			buffer.readf32(samples, at + 12),
 			buffer.readf32(samples, at + 16),
-			buffer.readf32(samples, at + 20),
-			(i + 0.5) * 0.7548776662466927 % 1, -- spread evenly, and the same every time
-			(i + 0.5) * 0.5698402909980532 % 1
+			buffer.readf32(samples, at + 20)
 		)
-		local _, blocker: number = RayTracer.trace(
-			scene,
+		local isHidden: boolean = isBlocked(
+			world,
 			buffer.readf32(samples, at),
 			buffer.readf32(samples, at + 4),
 			buffer.readf32(samples, at + 8),
 			dx,
 			dy,
 			dz,
-			MAX_DISTANCE,
-			true
+			MAX_DISTANCE
 		)
-		buffer.writef32(sky, i * 4, if blocker < 0 then 1 else 0)
+		buffer.writef32(sky, i * 4, if isHidden then 0 else 1)
 	end
-	return { samples = samples, sampleCount = count, sky = sky }
+	return { samples = samples, sampleCount = count, sky = sky, still = still, reach = reach }
 end
 
 -- Whether nothing is between a surface and a probe
-local function canSee(scene: RayTracer.Scene, x: number, y: number, z: number, to: Vector3): boolean
+local function canSee(world: World, x: number, y: number, z: number, to: Vector3): boolean
 	-- The direction isn't shortened to 1 stud, so a distance of 1 is the whole way
-	local _, blocker: number = RayTracer.trace(scene, x, y, z, to.X - x, to.Y - y, to.Z - z, 1, true)
-	return blocker < 0
+	return not isBlocked(world, x, y, z, to.X - x, to.Y - y, to.Z - z, 1)
 end
 
 -- Of the probes on a cell's floors, the nearest in height that a surface can see.
@@ -960,7 +1167,7 @@ local function nearestSeen(
 	for _, probe: number in probes do
 		local at: Vector3 = grid.places[probe]
 		local gap: number = math.abs(at.Y - y)
-		if gap < least and (at == place or canSee(world.scene, x, y, z, at)) then
+		if gap < least and (at == place or canSee(world, x, y, z, at)) then
 			nearest, least = probe, gap
 		end
 	end
@@ -1015,6 +1222,65 @@ function BounceTracing.borrow(world: World, probe: Probe, place: Vector3, grid: 
 	return shares
 end
 
+-- What a move means for a probe, given boxes around where the parts were and are:
+-- whether it sees different surfaces, whether it may borrow from different probes,
+-- and whether its own light may differ. Sky rays are traced again here.
+function BounceTracing.affected(
+	world: World,
+	probe: Probe,
+	place: Vector3,
+	grid: Grid?,
+	boxes: { Vector3 },
+	sky: Sky
+): (boolean, boolean, boolean)
+	local reach: buffer? = probe.reach
+	if not reach then
+		return true, true, true -- nothing could move until now
+	end
+	for ray = 0, RAYS_PER_PROBE - 1 do
+		local dx: number, dy: number, dz: number = sphereDirection(ray)
+		if crosses(boxes, place.X, place.Y, place.Z, dx, dy, dz, buffer.readf32(reach, ray * 4)) then
+			return true, true, true
+		end
+	end
+	local samples: buffer = probe.samples
+	local seen: buffer? = probe.sky
+	local toLight: Vector3 = sky.toLight
+	local newLinks: boolean, newLight: boolean = false, false
+	for i = 0, probe.sampleCount - 1 do
+		local at: number = i * SAMPLE_BYTES
+		local x: number, y: number, z: number =
+			buffer.readf32(samples, at), buffer.readf32(samples, at + 4), buffer.readf32(samples, at + 8)
+		local nx: number, ny: number, nz: number =
+			buffer.readf32(samples, at + 12), buffer.readf32(samples, at + 16), buffer.readf32(samples, at + 20)
+		if seen then
+			local dx: number, dy: number, dz: number = skyDirection(i, nx, ny, nz)
+			if crosses(boxes, x, y, z, dx, dy, dz, MAX_DISTANCE) then
+				local open: number = if isBlocked(world, x, y, z, dx, dy, dz, MAX_DISTANCE) then 0 else 1
+				newLight = newLight or open ~= buffer.readf32(seen, i * 4)
+				buffer.writef32(seen, i * 4, open)
+			end
+		end
+		if not newLight and sky.strength > 0 and nx * toLight.X + ny * toLight.Y + nz * toLight.Z > 0 then
+			newLight = crosses(boxes, x, y, z, toLight.X, toLight.Y, toLight.Z, MAX_DISTANCE)
+		end
+		if grid and not newLinks then
+			local cellX: number = math.floor((x - grid.x) / grid.pitchX - 0.5)
+			local cellZ: number = math.floor((z - grid.z) / grid.pitchZ - 0.5)
+			for corner = 0, 3 do
+				local cx: number, cz: number = cellX + corner % 2, cellZ + corner // 2
+				if cx >= 0 and cz >= 0 and cx < grid.countX and cz < grid.countZ then
+					for _, other: number in grid.probes[cx * grid.countZ + cz + 1] do
+						local to: Vector3 = grid.places[other]
+						newLinks = newLinks or crosses(boxes, x, y, z, to.X - x, to.Y - y, to.Z - z, 1)
+					end
+				end
+			end
+		end
+	end
+	return false, newLinks, newLight
+end
+
 -- Average light arriving at a probe
 function BounceTracing.gather(world: World, probe: Probe, sky: Sky): (number, number, number)
 	local samples: buffer = probe.samples
@@ -1035,18 +1301,17 @@ function BounceTracing.gather(world: World, probe: Probe, sky: Sky): (number, nu
 		local nz: number = buffer.readf32(samples, at + 20)
 		local facing: number = nx * lx + ny * ly + nz * lz
 		if facing > 0 and sky.strength > 0 then
-			local _, blocker: number = RayTracer.trace(
-				world.scene,
+			local isShaded: boolean = isBlocked(
+				world,
 				buffer.readf32(samples, at),
 				buffer.readf32(samples, at + 4),
 				buffer.readf32(samples, at + 8),
 				lx,
 				ly,
 				lz,
-				MAX_DISTANCE,
-				true
+				MAX_DISTANCE
 			)
-			if blocker >= 0 then
+			if isShaded then
 				facing = 0
 			end
 		else
@@ -2087,14 +2352,15 @@ export type Geometry = {
 
 local BAKE_NAME: string = "BounceLightBake"
 local IGNORE_TAG: string = "BounceLightIgnore"
+local MOVING_TAG: string = "BounceLightMoving"
 local MAX_SURFACES: number = 65535
 
 local SceneGeometry = { BAKE_NAME = BAKE_NAME }
 
-local function isIgnored(item: Instance, map: Instance): boolean
+local function hasTag(item: Instance, map: Instance, tag: string): boolean
 	local at: Instance? = item
 	while at and at ~= map do
-		if CollectionService:HasTag(at, IGNORE_TAG) then
+		if CollectionService:HasTag(at, tag) then
 			return true
 		end
 		at = at.Parent
@@ -2102,19 +2368,45 @@ local function isIgnored(item: Instance, map: Instance): boolean
 	return false
 end
 
--- Anchored, visible parts that aren't tagged BounceLightIgnore
+local function isVisible(part: BasePart): boolean
+	return not part:IsA("Terrain") and part.Transparency < 0.9
+end
+
+-- Anchored, visible parts that aren't tagged BounceLightIgnore or BounceLightMoving
 function SceneGeometry.parts(map: Instance, minSize: number): { BasePart }
 	local parts: { BasePart } = {}
 	for _, item: Instance in map:GetDescendants() do
 		if
 			item:IsA("BasePart")
-			and not item:IsA("Terrain")
 			and item.Anchored
-			and item.Transparency < 0.9
+			and isVisible(item)
 			and math.max(item.Size.X, item.Size.Y, item.Size.Z) >= minSize
-			and not isIgnored(item, map)
+			and not hasTag(item, map, IGNORE_TAG)
+			and not hasTag(item, map, MOVING_TAG)
 		then
 			table.insert(parts, item)
+		end
+	end
+	return parts
+end
+
+-- Visible parts tagged BounceLightMoving, or inside something that is. They needn't
+-- be anchored, and are found again each time, so they can come and go.
+function SceneGeometry.movingParts(map: Instance): { BasePart }
+	local parts: { BasePart } = {}
+	local found: { [Instance]: boolean } = {}
+	local function add(item: Instance): ()
+		if item:IsA("BasePart") and not found[item] and isVisible(item) and not hasTag(item, map, IGNORE_TAG) then
+			found[item] = true
+			table.insert(parts, item)
+		end
+	end
+	for _, tagged: Instance in CollectionService:GetTagged(MOVING_TAG) do
+		if tagged:IsDescendantOf(map) then
+			add(tagged)
+			for _, item: Instance in tagged:GetDescendants() do
+				add(item)
+			end
 		end
 	end
 	return parts
@@ -2212,9 +2504,10 @@ local function addPart(
 	end
 end
 
--- rest() is called often and may let a frame through
-function SceneGeometry.collect(map: Instance, minSize: number, rest: () -> ()): Geometry
-	local parts: { BasePart } = SceneGeometry.parts(map, minSize)
+local baked: { [string]: Mesh }? = nil -- kept, as moving parts need it again and again
+
+-- The triangles of some parts. rest() is called often and may let a frame through.
+function SceneGeometry.triangles(parts: { BasePart }, rest: () -> ()): Geometry
 	if #parts > MAX_SURFACES then
 		warn(`[BounceLight] {#parts} parts found; only the largest {MAX_SURFACES} are traced`)
 		table.sort(parts, function(a: BasePart, b: BasePart): boolean
@@ -2222,7 +2515,8 @@ function SceneGeometry.collect(map: Instance, minSize: number, rest: () -> ()): 
 		end)
 		parts = table.move(parts, 1, MAX_SURFACES, 1, {})
 	end
-	local meshes: { [string]: Mesh } = loadBake()
+	local meshes: { [string]: Mesh } = baked or loadBake()
+	baked = meshes
 	local box: Mesh = makeBox()
 
 	local chosen: { Mesh } = {}
@@ -2233,9 +2527,9 @@ function SceneGeometry.collect(map: Instance, minSize: number, rest: () -> ()): 
 	for i, part: BasePart in parts do
 		local mesh: Mesh = box
 		if part:IsA("MeshPart") then
-			local baked: Mesh? = meshes[part.MeshId]
-			if baked then
-				mesh = baked
+			local shape: Mesh? = meshes[part.MeshId]
+			if shape then
+				mesh = shape
 			else
 				boxedMeshes += 1
 			end
@@ -2275,6 +2569,10 @@ function SceneGeometry.collect(map: Instance, minSize: number, rest: () -> ()): 
 	}
 end
 
+function SceneGeometry.collect(map: Instance, minSize: number, rest: () -> ()): Geometry
+	return SceneGeometry.triangles(SceneGeometry.parts(map, minSize), rest)
+end
+
 return SceneGeometry
 ]]></ProtectedString></Properties></Item>
 <Item class="ModuleScript" referent="R8"><Properties><string name="Name">Worker</string><ProtectedString name="Source"><![CDATA[--!strict
@@ -2285,16 +2583,14 @@ local RunService = game:GetService("RunService")
 
 local BounceTracing = require(script.Parent.BounceTracing)
 
-local FRAME_BUDGET: number = 0.002 -- seconds of tracing per frame on each thread
-
--- Runs work(i) for each i in parallel, a little each frame. Ends in serial.
-local function pace(count: number, work: (number) -> ()): number
+-- Runs work(i) for each i in parallel, for up to budget seconds a frame. Ends in serial.
+local function pace(budget: number, count: number, work: (number) -> ()): number
 	local busy: number = 0
 	local started: number = os.clock()
 	for i = 1, count do
 		work(i)
 		local spent: number = os.clock() - started
-		if spent > FRAME_BUDGET and i < count then
+		if spent > budget and i < count then
 			busy += spent
 			task.synchronize()
 			RunService.Heartbeat:Wait()
@@ -2309,9 +2605,12 @@ end
 
 return function(actor: Actor, results: BindableEvent): ()
 	local worker: number = actor:GetAttribute("Worker") :: number
+	local budget: number = actor:GetAttribute("Budget") :: number
 	local world: BounceTracing.World? = nil
 	local places: { Vector3 } = {}
 	local probes: { BounceTracing.Probe | false } = {} -- false: stuck inside something
+	local cells: BounceTracing.Grid? = nil
+	local light: { number } = {} -- at each probe: red, green, blue, red, ...
 
 	actor:BindToMessage("World", function(sent: BounceTracing.World): ()
 		world = sent
@@ -2322,7 +2621,7 @@ return function(actor: Actor, results: BindableEvent): ()
 		local current: BounceTracing.World = assert(world, "no world yet")
 		places = positions
 		local usable: { boolean } = table.create(#positions, false)
-		local seconds: number = pace(#positions, function(i: number): ()
+		local seconds: number = pace(budget, #positions, function(i: number): ()
 			local at: Vector3 = positions[i]
 			local probe: BounceTracing.Probe? = BounceTracing.look(current, at.X, at.Y, at.Z, checkSky)
 			probes[i] = probe or false
@@ -2334,8 +2633,9 @@ return function(actor: Actor, results: BindableEvent): ()
 	-- Works out where each probe borrows light from. Values: one list per probe.
 	actor:BindToMessageParallel("Borrow", function(turn: number, grid: BounceTracing.Grid): ()
 		local current: BounceTracing.World = assert(world, "no world yet")
+		cells = grid
 		local lists: { { number } } = table.create(#probes)
-		local seconds: number = pace(#probes, function(i: number): ()
+		local seconds: number = pace(budget, #probes, function(i: number): ()
 			local probe: BounceTracing.Probe | false = probes[i]
 			lists[i] = if probe then BounceTracing.borrow(current, probe, places[i], grid) else {}
 		end)
@@ -2345,8 +2645,8 @@ return function(actor: Actor, results: BindableEvent): ()
 	-- Works out the light at each probe. Values: red, green, blue, red, green, ...
 	actor:BindToMessageParallel("Gather", function(turn: number, sky: BounceTracing.Sky): ()
 		local current: BounceTracing.World = assert(world, "no world yet")
-		local light: { number } = table.create(#probes * 3, 0)
-		local seconds: number = pace(#probes, function(i: number): ()
+		light = table.create(#probes * 3, 0)
+		local seconds: number = pace(budget, #probes, function(i: number): ()
 			local probe: BounceTracing.Probe | false = probes[i]
 			if probe then
 				light[i * 3 - 2], light[i * 3 - 1], light[i * 3] = BounceTracing.gather(current, probe, sky)
@@ -2354,6 +2654,37 @@ return function(actor: Actor, results: BindableEvent): ()
 		end)
 		results:Fire(worker, turn, seconds, light)
 	end)
+
+	-- Takes in moving parts that have changed, and redoes only what that affects.
+	-- Values: the light at every probe, and the probes that now borrow differently.
+	actor:BindToMessageParallel(
+		"Move",
+		function(turn: number, moving: BounceTracing.Solid, boxes: { Vector3 }, sky: BounceTracing.Sky): ()
+			local current: BounceTracing.World = assert(world, "no world yet")
+			current.moving = moving
+			local relinked: { { index: number, list: { number } } } = {}
+			local seconds: number = pace(budget, #probes, function(i: number): ()
+				local probe: BounceTracing.Probe | false = probes[i]
+				if not probe then
+					return
+				end
+				local at: Vector3 = places[i]
+				local newView: boolean, newLinks: boolean, newLight: boolean =
+					BounceTracing.affected(current, probe, at, cells, boxes, sky)
+				if newView then
+					probe = BounceTracing.look(current, at.X, at.Y, at.Z, probe.sky ~= nil, probe) or probe
+					probes[i] = probe
+				end
+				if newLinks and cells then
+					table.insert(relinked, { index = i, list = BounceTracing.borrow(current, probe, at, cells) })
+				end
+				if newLight then
+					light[i * 3 - 2], light[i * 3 - 1], light[i * 3] = BounceTracing.gather(current, probe, sky)
+				end
+			end)
+			results:Fire(worker, turn, seconds, { light = light, relinked = relinked })
+		end
+	)
 
 	results:Fire(worker, 0, 0, {})
 end
