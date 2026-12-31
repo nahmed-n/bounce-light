@@ -39,6 +39,8 @@ export type Stats = {
 	UpdateSeconds: number, -- the last update, from start to finish
 	TracingSeconds: number, -- the last update, added up over the threads
 	Updates: number,
+	MoveSeconds: number, -- the last time a moving part changed the light, from start to finish
+	Moves: number,
 }
 
 export type Run = {
@@ -52,7 +54,10 @@ type Place = {
 	gain: number, -- brightness for the light arriving there
 }
 
-type Answer = { seconds: number, values: { any } }
+type Answer = { seconds: number, values: any }
+
+-- A moving part as the lights last saw it
+type Pose = { frame: CFrame, size: Vector3, colour: Color3, material: Enum.Material }
 
 type Team = {
 	folder: Folder,
@@ -76,6 +81,9 @@ local FADE_START: number = 0.864 -- share of its range a PointLight lights fully
 local FADE_POWER: number = 0.842 -- how the light it adds to the floor grows with that
 local SMALL_MAP: number = 5000 -- triangles; one thread is plenty below this
 local BOUNCES: number = 4 -- extra bounces with FullBounces; more add almost nothing
+local TRACING_SLICE: number = 0.008 -- seconds of tracing a frame, shared by the threads
+local LEAST_SLICE: number = 0.002 -- but at least this much for each
+local MOVE_CHECK: number = 0.1 -- seconds between checks for moving parts
 local SETUP_SLICE: number = 0.008 -- seconds of setup work before letting a frame through
 
 local SUNLIGHT: Color3 = Color3.fromRGB(255, 240, 214)
@@ -145,7 +153,7 @@ local function startTeam(threads: number): Team
 
 	local results: BindableEvent = Instance.new("BindableEvent")
 	results.Name = "Results"
-	results.Event:Connect(function(worker: number, turn: number, seconds: number, values: { any }): ()
+	results.Event:Connect(function(worker: number, turn: number, seconds: number, values: any): ()
 		if turn == team.turn then -- anything else is a late answer to an old question
 			team.answers[worker] = { seconds = seconds, values = values }
 		end
@@ -156,6 +164,7 @@ local function startTeam(threads: number): Team
 		local actor: Actor = Instance.new("Actor")
 		actor.Name = "Thread" .. i
 		actor:SetAttribute("Worker", i)
+		actor:SetAttribute("Budget", math.max(TRACING_SLICE / threads, LEAST_SLICE))
 		local code: Script = script.LightWorker:Clone()
 		code.Enabled = true
 		code.Parent = actor
@@ -286,6 +295,24 @@ local function makeLight(position: Vector3, range: number): PointLight
 	return light
 end
 
+local function isSamePose(a: Pose, b: Pose): boolean
+	return (a.frame.Position - b.frame.Position).Magnitude < 0.05
+		and a.frame.LookVector:Dot(b.frame.LookVector) > 0.99999
+		and a.frame.UpVector:Dot(b.frame.UpVector) > 0.99999
+		and (a.size - b.size).Magnitude < 0.05
+		and a.colour == b.colour
+		and a.material == b.material
+end
+
+-- Adds the corners of an upright box around a part
+local function addBox(boxes: { Vector3 }, pose: Pose): ()
+	local right: Vector3, up: Vector3, look: Vector3 = pose.frame.RightVector, pose.frame.UpVector, pose.frame.LookVector
+	local half: Vector3 = (right:Abs() * pose.size.X + up:Abs() * pose.size.Y + look:Abs() * pose.size.Z) / 2
+		+ Vector3.one * 0.1
+	table.insert(boxes, pose.frame.Position - half)
+	table.insert(boxes, pose.frame.Position + half)
+end
+
 local BounceLight = {}
 
 -- Reads the map, places the lights and keeps them in step with the sky.
@@ -305,8 +332,8 @@ function BounceLight.start(options: Options?): Run
 		end
 	end
 
-	local geometry: SceneGeometry.Geometry =
-		SceneGeometry.collect(chosen.Map or workspace, chosen.MinPartSize or 1, rest)
+	local map: Instance = chosen.Map or workspace
+	local geometry: SceneGeometry.Geometry = SceneGeometry.collect(map, chosen.MinPartSize or 1, rest)
 	assert(geometry.triangleCount > 0, "BounceLight found no anchored, visible parts to trace")
 	if geometry.boxedMeshes > 0 then
 		warn(`[BounceLight] {geometry.boxedMeshes} meshes are traced as boxes; run BakeMeshes to use their real shape`)
@@ -318,6 +345,47 @@ function BounceLight.start(options: Options?): Run
 		surfaceOf = geometry.surfaceOf,
 		surfaces = geometry.surfaces,
 	}
+
+	local poses: { [BasePart]: Pose } = {}
+
+	-- Looks at the moving parts again. Returns boxes around those that changed, as
+	-- they were and as they are, and the parts' new triangles; or nil if none did.
+	local function readMoving(): ({ Vector3 }?, BounceTracing.Solid?)
+		local parts: { BasePart } = SceneGeometry.movingParts(map)
+		local boxes: { Vector3 } = {}
+		local now: { [BasePart]: Pose } = {}
+		for _, part: BasePart in parts do
+			local pose: Pose = { frame = part.CFrame, size = part.Size, colour = part.Color, material = part.Material }
+			local before: Pose? = poses[part]
+			if before and isSamePose(before, pose) then
+				now[part] = before
+			else
+				now[part] = pose
+				addBox(boxes, pose)
+				if before then
+					addBox(boxes, before)
+				end
+			end
+		end
+		for part: BasePart, before: Pose in poses do
+			if not now[part] then
+				addBox(boxes, before)
+			end
+		end
+		if #boxes == 0 then
+			return nil, nil
+		end
+		poses = now
+		local function noRest(): () end
+		local shape: SceneGeometry.Geometry = SceneGeometry.triangles(parts, noRest)
+		return boxes, {
+			scene = RayTracer.build(shape.corners, shape.triangleCount, noRest),
+			surfaceOf = shape.surfaceOf,
+			surfaces = shape.surfaces,
+		}
+	end
+	local _, moving: BounceTracing.Solid? = readMoving()
+	world.moving = moving
 
 	local low: Vector3 = chosen.Low or geometry.low
 	local high: Vector3 = chosen.High or geometry.high
@@ -368,6 +436,8 @@ function BounceLight.start(options: Options?): Run
 		UpdateSeconds = 0,
 		TracingSeconds = 0,
 		Updates = 0,
+		MoveSeconds = 0,
+		Moves = 0,
 	}
 	local lights: { { PointLight | false } } = {} -- per thread, in its probe order
 	local fullBounces: boolean = chosen.FullBounces ~= false
@@ -442,23 +512,13 @@ function BounceLight.start(options: Options?): Run
 		end
 	end
 
-	local function update(sky: Sky): boolean
-		local began: number = os.clock()
-		local turn: number = nextTurn(team)
-		for _, actor: Actor in team.actors do
-			actor:SendMessage("Gather", turn, sky)
-		end
-		if not collect(team) then
-			return false
-		end
-		local seconds: number = 0
+	-- Sets the lights, from the light each thread found at its probes
+	local function show(arrived: { { number } }): ()
 		local values: { number } = {} -- red, green and blue of every light in turn
 		for i, list: { PointLight | false } in lights do
-			local answer: Answer = team.answers[i]
-			seconds += answer.seconds
 			for k, light: PointLight | false in list do
 				if light then
-					table.move(answer.values, k * 3 - 2, k * 3, #values + 1, values)
+					table.move(arrived[i], k * 3 - 2, k * 3, #values + 1, values)
 				end
 			end
 		end
@@ -479,9 +539,65 @@ function BounceLight.start(options: Options?): Run
 				end
 			end
 		end
+	end
+
+	local function update(sky: Sky): boolean
+		local began: number = os.clock()
+		local turn: number = nextTurn(team)
+		for _, actor: Actor in team.actors do
+			actor:SendMessage("Gather", turn, sky)
+		end
+		if not collect(team) then
+			return false
+		end
+		local seconds: number = 0
+		local arrived: { { number } } = {}
+		for i, answer: Answer in team.answers do
+			seconds += answer.seconds
+			arrived[i] = answer.values
+		end
+		show(arrived)
 		stats.UpdateSeconds = os.clock() - began
 		stats.TracingSeconds = seconds
 		stats.Updates += 1
+		return true
+	end
+
+	-- Follows moving parts, if any have changed
+	local function move(sky: Sky): boolean
+		local began: number = os.clock()
+		local boxes: { Vector3 }?, solid: BounceTracing.Solid? = readMoving()
+		if not boxes then
+			return true
+		end
+		local turn: number = nextTurn(team)
+		for _, actor: Actor in team.actors do
+			actor:SendMessage("Move", turn, solid, boxes, sky)
+		end
+		if not collect(team) then
+			return false
+		end
+		local arrived: { { number } } = {}
+		local first: number = 0 -- lights in the threads before this one
+		for i, list: { PointLight | false } in lights do
+			local values: any = team.answers[i].values
+			arrived[i] = values.light
+			local numbers: { number } = {} -- probe -> light
+			local count: number = 0
+			for k, light: PointLight | false in list do
+				count += if light then 1 else 0
+				numbers[k] = first + count
+			end
+			if links then
+				for _, change: { index: number, list: { number } } in values.relinked do
+					links[numbers[change.index]] = change.list
+				end
+			end
+			first += count
+		end
+		show(arrived)
+		stats.MoveSeconds = os.clock() - began
+		stats.Moves += 1
 		return true
 	end
 
@@ -490,13 +606,21 @@ function BounceLight.start(options: Options?): Run
 	stats.SetupSeconds = os.clock() - started
 
 	task.spawn(function(): ()
+		local interval: number = chosen.Interval or 1.5
+		local checked: number = os.clock()
 		while team.running do
-			task.wait(chosen.Interval or 1.5)
-			local now: Sky = readSky()
-			if team.running and not isSameSky(sky, now) then -- a still sky costs nothing
-				sky = now
-				if not update(now) then
-					return
+			task.wait(math.min(interval, MOVE_CHECK))
+			if not team.running or not move(sky) then
+				return
+			end
+			if os.clock() - checked >= interval then
+				checked = os.clock()
+				local now: Sky = readSky()
+				if not isSameSky(sky, now) then -- a still sky costs nothing
+					sky = now
+					if not update(now) then
+						return
+					end
 				end
 			end
 		end

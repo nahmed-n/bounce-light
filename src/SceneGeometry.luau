@@ -34,14 +34,15 @@ export type Geometry = {
 
 local BAKE_NAME: string = "BounceLightBake"
 local IGNORE_TAG: string = "BounceLightIgnore"
+local MOVING_TAG: string = "BounceLightMoving"
 local MAX_SURFACES: number = 65535
 
 local SceneGeometry = { BAKE_NAME = BAKE_NAME }
 
-local function isIgnored(item: Instance, map: Instance): boolean
+local function hasTag(item: Instance, map: Instance, tag: string): boolean
 	local at: Instance? = item
 	while at and at ~= map do
-		if CollectionService:HasTag(at, IGNORE_TAG) then
+		if CollectionService:HasTag(at, tag) then
 			return true
 		end
 		at = at.Parent
@@ -49,19 +50,45 @@ local function isIgnored(item: Instance, map: Instance): boolean
 	return false
 end
 
--- Anchored, visible parts that aren't tagged BounceLightIgnore
+local function isVisible(part: BasePart): boolean
+	return not part:IsA("Terrain") and part.Transparency < 0.9
+end
+
+-- Anchored, visible parts that aren't tagged BounceLightIgnore or BounceLightMoving
 function SceneGeometry.parts(map: Instance, minSize: number): { BasePart }
 	local parts: { BasePart } = {}
 	for _, item: Instance in map:GetDescendants() do
 		if
 			item:IsA("BasePart")
-			and not item:IsA("Terrain")
 			and item.Anchored
-			and item.Transparency < 0.9
+			and isVisible(item)
 			and math.max(item.Size.X, item.Size.Y, item.Size.Z) >= minSize
-			and not isIgnored(item, map)
+			and not hasTag(item, map, IGNORE_TAG)
+			and not hasTag(item, map, MOVING_TAG)
 		then
 			table.insert(parts, item)
+		end
+	end
+	return parts
+end
+
+-- Visible parts tagged BounceLightMoving, or inside something that is. They needn't
+-- be anchored, and are found again each time, so they can come and go.
+function SceneGeometry.movingParts(map: Instance): { BasePart }
+	local parts: { BasePart } = {}
+	local found: { [Instance]: boolean } = {}
+	local function add(item: Instance): ()
+		if item:IsA("BasePart") and not found[item] and isVisible(item) and not hasTag(item, map, IGNORE_TAG) then
+			found[item] = true
+			table.insert(parts, item)
+		end
+	end
+	for _, tagged: Instance in CollectionService:GetTagged(MOVING_TAG) do
+		if tagged:IsDescendantOf(map) then
+			add(tagged)
+			for _, item: Instance in tagged:GetDescendants() do
+				add(item)
+			end
 		end
 	end
 	return parts
@@ -159,9 +186,10 @@ local function addPart(
 	end
 end
 
--- rest() is called often and may let a frame through
-function SceneGeometry.collect(map: Instance, minSize: number, rest: () -> ()): Geometry
-	local parts: { BasePart } = SceneGeometry.parts(map, minSize)
+local baked: { [string]: Mesh }? = nil -- kept, as moving parts need it again and again
+
+-- The triangles of some parts. rest() is called often and may let a frame through.
+function SceneGeometry.triangles(parts: { BasePart }, rest: () -> ()): Geometry
 	if #parts > MAX_SURFACES then
 		warn(`[BounceLight] {#parts} parts found; only the largest {MAX_SURFACES} are traced`)
 		table.sort(parts, function(a: BasePart, b: BasePart): boolean
@@ -169,7 +197,8 @@ function SceneGeometry.collect(map: Instance, minSize: number, rest: () -> ()): 
 		end)
 		parts = table.move(parts, 1, MAX_SURFACES, 1, {})
 	end
-	local meshes: { [string]: Mesh } = loadBake()
+	local meshes: { [string]: Mesh } = baked or loadBake()
+	baked = meshes
 	local box: Mesh = makeBox()
 
 	local chosen: { Mesh } = {}
@@ -180,9 +209,9 @@ function SceneGeometry.collect(map: Instance, minSize: number, rest: () -> ()): 
 	for i, part: BasePart in parts do
 		local mesh: Mesh = box
 		if part:IsA("MeshPart") then
-			local baked: Mesh? = meshes[part.MeshId]
-			if baked then
-				mesh = baked
+			local shape: Mesh? = meshes[part.MeshId]
+			if shape then
+				mesh = shape
 			else
 				boxedMeshes += 1
 			end
@@ -220,6 +249,10 @@ function SceneGeometry.collect(map: Instance, minSize: number, rest: () -> ()): 
 		low = low,
 		high = high,
 	}
+end
+
+function SceneGeometry.collect(map: Instance, minSize: number, rest: () -> ()): Geometry
+	return SceneGeometry.triangles(SceneGeometry.parts(map, minSize), rest)
 end
 
 return SceneGeometry
