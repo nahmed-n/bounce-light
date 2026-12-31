@@ -1,6 +1,6 @@
 # Performance
 
-Measured on 30 December 2026 in Roblox Studio 0.751, on one Windows PC at the highest graphics quality (2090 x 944 viewport). Studio isn't a live server, and this PC isn't a phone. Measure your own game before relying on these.
+Measured on 30 December 2026 in Roblox Studio 0.751, on one Windows laptop with an NVIDIA RTX 2000 Ada graphics chip, at the highest graphics quality (2090 x 944 viewport). Studio isn't a live server, and this PC isn't a phone. Measure your own game before relying on these.
 
 ## Players' devices
 

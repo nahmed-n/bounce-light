@@ -22,9 +22,19 @@ Both pictures are the same plain blocks with a new place's lighting settings. No
 
 **4. You don't place the lights.** BounceLight works out where they go, what colour they are and how bright, then follows your day and night cycle.
 
-**5. It's cheap for players.** In a scene of 901 blocks, 89 lights added about 0.7 ms of graphics time to a 16.7 ms frame.
+**5. It leaves almost the whole frame free.** The ray tracing happens on your server, so players' devices only draw ordinary lights. In our test, 89 bounce lights used about 4% of a 60 FPS frame.
 
-![Bar chart of graphics time per frame](docs/chart-cost.svg)
+![How a 16.7 ms frame is spent: Roblox 1.4 ms, BounceLight 0.7 ms, 14.6 ms free](docs/chart-frame.svg)
+
+For a sense of scale, here is what makers of well-known lighting systems publish:
+
+| System | Published graphics cost | Share of a 60 FPS frame |
+|---|---|---|
+| **BounceLight** in Roblox | 0.7 ms, measured by us | 4% |
+| [NVIDIA RTXGI](https://developer.nvidia.com/blog/rtx-global-illumination-part-i) | About 1 ms, in one 1080p demo on an RTX 2080 Ti | 6% |
+| [Unreal Engine Lumen](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-performance-guide-for-unreal-engine) | 4 ms budget on consoles at 1080p, for 60 FPS | 24% |
+
+**This isn't a speed contest.** The hardware and scenes differ, and those systems do far more: they light every pixel in detail and react to moving objects, and Lumen's budget includes reflections. BounceLight is a lighter approximation, made for what Roblox allows.
 
 | | Roblox alone | With BounceLight |
 |---|---|---|

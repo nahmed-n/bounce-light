@@ -78,7 +78,29 @@ Percentages are of the sunlit floor's brightness. The calculation leaves out lig
 | Draw calls, street / overhead | 9 / 11 | 9 / 11 | 9 / 11 |
 | Frame rate | 60 FPS | 60 FPS | 60 FPS |
 
+That is about 4% of the 16.7 ms available at 60 FPS. This scene is very simple, so Roblox's own share is tiny and BounceLight's 0.7 ms is about half as much again. In a busier game the lights would be a smaller part of the total.
+
+![How a 16.7 ms frame is spent](chart-frame.svg)
+
 GPU timings jump around, which is why one 50-light reading is higher than the 89-light one. More detail is in [PERFORMANCE.md](PERFORMANCE.md).
+
+## Next to other engines
+
+These show what bounced light usually costs. **They are not a like-for-like benchmark**: the hardware, scenes and features all differ.
+
+| | BounceLight | NVIDIA RTXGI | Unreal Engine Lumen |
+|---|---|---|---|
+| Published graphics cost | 0.7 ms (our measurement) | About 1 ms in a demo; 1 to 2 ms a frame advised | 4 ms budget for 60 FPS, 8 ms for 30 FPS |
+| Measured on | RTX 2000 Ada laptop, 2090 x 944 | RTX 2080 Ti, 1080p | Consoles, 1080p |
+| Where rays are traced | Game server | Player's graphics card | Player's graphics card |
+| Detail | One light per 24 studs or so | Grid of probes, applied to every pixel | Every pixel, with fine detail |
+| Moving objects | No | Yes | Yes |
+| Reflections | No | No, needs a separate system | Yes, included in the budget |
+| Works in Roblox | Yes | No | No |
+
+RTXGI also works by placing light probes in a grid, so the basic idea behind BounceLight is well established. The big engines give better, more exact lighting. BounceLight's advantage is that it brings some of that look to Roblox, where developers can't use them.
+
+Sources: [RTX Global Illumination Part I](https://developer.nvidia.com/blog/rtx-global-illumination-part-i) (NVIDIA, 2019) and the [Lumen Performance Guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-performance-guide-for-unreal-engine) (Epic Games, Unreal Engine 5.9), both read on 30 December 2026.
 
 ## Compared with other ways to get this look
 
