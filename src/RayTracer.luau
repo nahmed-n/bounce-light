@@ -79,6 +79,15 @@ function RayTracer.trace(
 	return Bvh.trace(scene.nodes, scene.triangles, origin, direction, maxDistance, anyHit)
 end
 
+-- How much solid a ray passes through. Starting inside a closed mesh, the second
+-- result is 1; anything else means the distance can't be trusted.
+function RayTracer.thickness(scene: Scene, origin: vector, direction: vector): (number, number)
+	if scene.triangleCount == 0 then
+		return 0, 0
+	end
+	return Bvh.thickness(scene.nodes, scene.triangles, origin, direction)
+end
+
 -- Unit normal of a triangle in tree order
 function RayTracer.normal(scene: Scene, triangle: number): (number, number, number)
 	local facing: vector = Bvh.normal(scene.triangles, triangle)

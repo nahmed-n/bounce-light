@@ -50,7 +50,7 @@ Last tracer result: the same triangle on all 100,000 rays, at most 0.00003 studs
 
 ### Thickness
 
-`thickness` measures how much solid a ray passes through. It is the first step towards light shining through thin objects. BounceLight doesn't use it yet, so `src/Bvh.luau` doesn't include it.
+`thickness` measures how much solid a ray passes through. `src/ThicknessMask.luau` uses it to work out how light shines through thin objects. `tests/translucency_meshes.py` makes the candle, leaf and statue used to test that, in Blender.
 
 | Check | Result |
 |---|---|
