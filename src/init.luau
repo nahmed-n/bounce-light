@@ -7,6 +7,7 @@
 --
 -- The map is read once, when it starts. Terrain and moving parts aren't traced.
 local Lighting = game:GetService("Lighting")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
 local BounceTracing = require(script.BounceTracing)
@@ -357,6 +358,24 @@ function BounceLight.start(options: Options?): Run
 		table.clear(lights)
 	end
 	return run
+end
+
+-- Makes parts tagged "Translucent" glow when the sun is behind them, once you
+-- have run BakeTranslucency. It doesn't need start(), and works with or without
+-- it. Call the function it returns to switch it off again.
+function BounceLight.startTranslucency(): () -> ()
+	assert(RunService:IsServer(), "BounceLight runs on the server")
+	assert(
+		ReplicatedStorage:FindFirstChild("BounceLightMasks"),
+		"BounceLight found no translucency masks; run BakeTranslucency in Studio first"
+	)
+	local code: Script = script.TranslucencyClient:Clone()
+	code.Enabled = true
+	code.Parent = ReplicatedStorage -- runs for everyone here, including players who join later
+	return function(): ()
+		code:SetAttribute("Stopped", true) -- a destroyed script couldn't tidy up after itself
+		task.delay(10, code.Destroy, code)
+	end
 end
 
 return BounceLight
