@@ -30,7 +30,15 @@ Measured in Roblox Studio 0.751, on one Windows laptop with an NVIDIA RTX 2000 A
 
 The two mesh maps were measured before the lights were given a longer reach, with fewer lights than today's defaults would place.
 
-With and without `FullBounces`, each measured twice in mirrored order on 31 December 2026:
+`FullBounces` is on by default. Since it began checking for walls between lights, setup takes longer than in the older tables below. Each figure is the average of four runs in mirrored order, on 31 December 2026:
+
+| Blocks | Triangles | Setup | Setup, `FullBounces = false` |
+|---|---|---|---|
+| 901 | 10,812 | 0.93 s | 0.57 s |
+| 3,604 | 43,248 | 1.27 s | 0.98 s |
+| 8,109 | 97,308 | 1.99 s | 1.57 s |
+
+Updates take the same time either way. Before that check was added, with and without `FullBounces`, each measured twice in mirrored order on 31 December 2026:
 
 | Blocks | Triangles | Lights | Setup | Setup, `FullBounces` | One update | One update, `FullBounces` |
 |---|---|---|---|---|---|---|

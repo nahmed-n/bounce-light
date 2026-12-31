@@ -27,7 +27,7 @@ export type Options = {
 	Threads: number?, -- each one keeps its own copy of the map
 	MinPartSize: number?, -- parts smaller than this are ignored
 	Interval: number?, -- seconds between checks for a changed sky
-	FullBounces: boolean?, -- follow light past the first bounce; truer indoors, and darker there
+	FullBounces: boolean?, -- false stops at the first bounce: less true, and brighter indoors
 	Sky: (() -> Sky)?, -- your own sun and sky; read from Lighting if left out
 }
 
@@ -302,7 +302,7 @@ function BounceLight.start(options: Options?): Run
 		Updates = 0,
 	}
 	local lights: { { PointLight | false } } = {} -- per thread, in its probe order
-	local fullBounces: boolean = chosen.FullBounces == true
+	local fullBounces: boolean = chosen.FullBounces ~= false
 	local links: { { number } }? = nil -- per light, counted through the threads in order
 
 	-- Asks every thread where its probes borrow light from
@@ -317,6 +317,7 @@ function BounceLight.start(options: Options?): Run
 			countX = countX,
 			countZ = countZ,
 			probes = table.create(countX * countZ, 0),
+			places = {},
 		}
 		local count: number = 0
 		for i, list: { PointLight | false } in lights do
@@ -327,6 +328,7 @@ function BounceLight.start(options: Options?): Run
 					local x: number = math.floor((place.X - grid.x) / grid.pitchX)
 					local z: number = math.floor((place.Z - grid.z) / grid.pitchZ)
 					grid.probes[x * countZ + z + 1] = count
+					grid.places[count] = place
 				end
 			end
 		end

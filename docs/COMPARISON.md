@@ -146,7 +146,7 @@ Placing lights by hand is still the best choice for a few special spots. The two
 
 ## With `FullBounces`
 
-Everything above uses the default, one bounce. The [`FullBounces`](INTEGRATION.md) option follows light further and checks which surfaces can see the sky.
+Everything above uses one bounce, which was the default when it was made. [`FullBounces`](INTEGRATION.md) is now on unless you turn it off. It follows light further, and checks which surfaces can see the sky and which lights can reach them through walls. That last check was added after the pictures and numbers below.
 
 ![A neon room at night and a closed room by day, with one bounce and with FullBounces](full-bounces.png)
 
