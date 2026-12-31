@@ -3,7 +3,8 @@
 --!optimize 2
 -- Runs on each player's device. Gives every baked "Translucent" part a glow that
 -- follows the sun, and dims it when something is in the way. The masks baked for
--- the nearest few sun directions are blended into one image per part.
+-- the nearest few sun directions are blended into one image, which copies of a
+-- mesh share while they face the same way.
 -- Attributes you can set on a part:
 --   LightTint: the colour of light coming through; made from its own colour if left out
 --   LightStrength: 1 is normal
@@ -29,6 +30,11 @@ local FADE_SPEED: number = 8 -- higher follows changes faster
 local FULL_GLOW: number = 2.5 -- emissive strength with the sun straight behind
 local FRONT_GLOW: number = 0.05 -- share left when the sun is behind the camera
 local REPAINT_ANGLE: number = math.cos(math.rad(2)) -- how far the sun may move before repainting
+-- Parts share an image if their rotations round to the same numbers. Steps of 1/256
+-- keep them within 0.55 degrees of it, and a part that turns more than 1 degree away
+-- leaves. Both are well under the 2 degrees above, so one repaint suits every member.
+local TURN_STEPS: number = 256
+local LEAVE_ANGLE: number = math.cos(math.rad(1))
 local BLENDED: number = 6 -- masks mixed at once; at most this many are close enough to matter
 local MOONLIGHT: number = 0.12
 local SUN_COLOUR: Color3 = Color3.fromRGB(255, 240, 214)
@@ -45,11 +51,21 @@ type Masks = {
 
 type Choice = { weight: number, start: number } -- start is where the mask begins
 
+-- One image, and the parts that show it
+type Group = {
+	key: string?, -- nil if no other part may join
+	turn: CFrame, -- the rotation it was made for
+	users: number, -- parts showing it, and parts still loading that will
+	masks: Masks,
+	image: EditableImage?,
+	making: boolean, -- a user is creating the image now
+	paintedFor: Vector3?, -- the sun direction in the image now, as its parts see it
+}
+
 type Entry = {
 	part: MeshPart,
-	masks: Masks,
-	image: EditableImage,
-	paintedFor: Vector3?, -- the sun direction in the image now, as the part sees it
+	group: Group,
+	left: boolean, -- has been given its own image, or tried to; happens only once
 	surface: SurfaceAppearance,
 	original: SurfaceAppearance?, -- put back when the part stops glowing
 	tint: Color3,
@@ -62,6 +78,7 @@ type Entry = {
 local entries: { Entry } = {}
 local entryOf: { [Instance]: Entry } = {}
 local loading: { [Instance]: boolean } = {}
+local groups: { [string]: Group } = {}
 local allMasks: { [string]: Masks } = {}
 local pictures: { [string]: EditableImage } = {}
 local scratch: { [number]: buffer } = {} -- pixels per mask -> where paint mixes it before copying it out
@@ -140,9 +157,74 @@ local function loadMasks(name: string): Masks?
 	return result
 end
 
--- Mixes the masks baked nearest to the sun into the part's image
-local function paint(entry: Entry, sun: Vector3): ()
-	local masks: Masks = entry.masks
+-- Finds the group for a part, or starts one. Nothing here waits, so parts loading
+-- at the same time can't start the same group twice. Each join needs one release.
+local function join(name: string, masks: Masks, part: MeshPart): Group
+	local turn: CFrame = part.CFrame.Rotation
+	local x: Vector3, y: Vector3 = turn.XVector * TURN_STEPS, turn.YVector * TURN_STEPS
+	local key: string = string.format(
+		"%s %d %d %d %d %d %d",
+		name,
+		math.round(x.X),
+		math.round(x.Y),
+		math.round(x.Z),
+		math.round(y.X),
+		math.round(y.Y),
+		math.round(y.Z)
+	)
+	local group: Group = groups[key]
+		or { key = key, turn = turn, users = 0, masks = masks, image = nil, making = false, paintedFor = nil }
+	groups[key] = group
+	group.users += 1
+	return group
+end
+
+-- Stops other parts joining, so the image can follow the one part that has it
+local function close(group: Group): ()
+	if group.key then
+		groups[group.key] = nil
+		group.key = nil
+	end
+end
+
+local function release(group: Group): ()
+	group.users -= 1
+	if group.users == 0 then
+		close(group)
+		if group.image then
+			group.image:Destroy()
+			group.image = nil
+		end
+	end
+end
+
+-- The first user makes the image and the rest wait. If that fails, the next one tries.
+local function imageFor(group: Group): EditableImage
+	while group.making do
+		task.wait()
+	end
+	if group.image then
+		return group.image
+	end
+	group.making = true
+	local size: Vector2 = Vector2.new(group.masks.size, group.masks.size)
+	local ok: boolean, result: any = pcall(function(): EditableImage?
+		return AssetService:CreateEditableImage({ Size = size })
+	end)
+	group.making = false -- even after an error, or the rest would wait for ever
+	assert(ok, result)
+	assert(result, "this device has no memory left for editable images")
+	group.image = result
+	return result
+end
+
+-- Mixes the masks baked nearest to the sun into the group's image
+local function paint(group: Group, sun: Vector3): ()
+	local image: EditableImage? = group.image
+	if not image then
+		return
+	end
+	local masks: Masks = group.masks
 	local chosen: { Choice } = {}
 	local size: number = masks.size * masks.size
 	local total: number = 0
@@ -182,8 +264,8 @@ local function paint(entry: Entry, sun: Vector3): ()
 			+ buffer.readu8(values, f + i) * wf
 		buffer.writeu32(pixels, i * 4, (value + 0.5) // 1 * 0x010101 + 0xFF000000)
 	end
-	entry.image:WritePixelsBuffer(Vector2.zero, entry.image.Size, pixels)
-	entry.paintedFor = sun
+	image:WritePixelsBuffer(Vector2.zero, image.Size, pixels)
+	group.paintedFor = sun
 end
 
 -- Surfaces made by scripts only take images, so existing textures are loaded as
@@ -259,7 +341,7 @@ local function remove(part: Instance): ()
 		entries[#entries] = nil
 	end
 	entry.surface:Destroy()
-	entry.image:Destroy()
+	release(entry.group)
 	if entry.original and part.Parent then
 		entry.original.Parent = part
 	end
@@ -282,16 +364,16 @@ local function add(part: Instance): ()
 		return
 	end
 	loading[part] = true
+	local joined: Group? = nil
 	local ok: boolean, problem: unknown = pcall(function(): ()
 		local masks: Masks? = loadMasks(name)
 		assert(masks, "its masks are missing; run BakeTranslucency again")
-		local size: Vector2 = Vector2.new(masks.size, masks.size)
-		local image: EditableImage? = AssetService:CreateEditableImage({ Size = size })
-		assert(image, "this device has no memory left for editable images")
+		local group: Group = join(name, masks, part)
+		joined = group
+		local image: EditableImage = imageFor(group)
 		local original: SurfaceAppearance? = part:FindFirstChildOfClass("SurfaceAppearance")
 		local surface: SurfaceAppearance = makeSurface(part, original, image)
-		if not part:IsDescendantOf(Workspace) or isOff() then
-			image:Destroy()
+		if not part:IsDescendantOf(Workspace) or not CollectionService:HasTag(part, TAG) or isOff() then
 			surface:Destroy() -- it left, or the effect was switched off, while loading
 			return
 		end
@@ -305,9 +387,8 @@ local function add(part: Instance): ()
 		local strength: unknown = part:GetAttribute("LightStrength")
 		local entry: Entry = {
 			part = part,
-			masks = masks,
-			image = image,
-			paintedFor = nil,
+			group = group,
+			left = false,
 			surface = surface,
 			original = original,
 			tint = tintFor(part),
@@ -320,9 +401,51 @@ local function add(part: Instance): ()
 		table.insert(entries, entry)
 	end)
 	loading[part] = nil
+	if joined and not entryOf[part] then
+		release(joined) -- it failed or wasn't needed; otherwise remove() does this later
+	end
 	if not ok then
 		warnOnce(`{part.Name} won't glow: {problem}`)
 	end
+end
+
+-- Gives a part that turned away from its group its own image. Running games can't
+-- change the image on a surface, so this makes a new surface, and swaps it in only
+-- once it is painted. Until then, or if it fails, the part keeps the old one.
+local function leave(entry: Entry, sun: Vector3): ()
+	entry.left = true
+	local old: Group = entry.group
+	local own: Group =
+		{ key = nil, turn = old.turn, users = 1, masks = old.masks, image = nil, making = false, paintedFor = nil }
+	local ok: boolean, problem: unknown = pcall(function(): ()
+		local image: EditableImage = imageFor(own)
+		paint(own, sun)
+		local surface: SurfaceAppearance = makeSurface(entry.part, entry.original, image)
+		if entryOf[entry.part] ~= entry then
+			surface:Destroy() -- removed while this was loading, and remove() has tidied up the rest
+			return
+		end
+		surface.Color = entry.surface.Color
+		surface.EmissiveStrength = entry.surface.EmissiveStrength
+		surface.EmissiveTint = entry.surface.EmissiveTint
+		surface.Parent = entry.part
+		entry.surface:Destroy()
+		entry.surface = surface
+		entry.group = own
+		release(old)
+	end)
+	if entry.group ~= own then
+		release(own)
+	end
+	if not ok then
+		warnOnce(`{entry.part.Name} can't have its own glow image: {problem}`)
+	end
+end
+
+local function hasTurned(part: MeshPart, group: Group): boolean
+	local a: CFrame, b: CFrame = part.CFrame, group.turn
+	local sum: number = a.XVector:Dot(b.XVector) + a.YVector:Dot(b.YVector) + a.ZVector:Dot(b.ZVector)
+	return (sum - 1) / 2 < LEAVE_ANGLE -- the cosine of the angle between two rotations
 end
 
 -- How much sunlight reaches a point: 0 is blocked, 1 is clear
@@ -337,7 +460,7 @@ local function sunlightAt(point: Vector3, toSun: Vector3, blockedBy: RaycastPara
 		local thing: Instance = hit.Instance
 		local other: Entry? = entryOf[thing]
 		if other then
-			light *= other.masks.through -- leaves in front of leaves still let some light by
+			light *= other.group.masks.through -- leaves in front of leaves still let some light by
 		elseif thing:IsA("BasePart") and thing.CastShadow and thing.Transparency < 0.5 then
 			return 0
 		end
@@ -384,7 +507,9 @@ local function step(): ()
 	local camera: Camera? = Workspace.CurrentCamera
 	local eye: Vector3 = if camera then camera.CFrame.Position else Vector3.zero
 	local now: number = os.clock()
-	local stalest: Entry? = nil
+	local leaver: Entry? = nil
+	local leaverSun: Vector3 = Vector3.zero
+	local stalest: Group? = nil
 	local stalestSun: Vector3 = Vector3.zero
 	local stalestMatch: number = REPAINT_ANGLE
 
@@ -394,6 +519,7 @@ local function step(): ()
 		end
 		local entry: Entry = entries[nextEntry]
 		nextEntry += 1
+		local group: Group = entry.group
 		local goal: number = 0
 		if power > 0 then
 			-- 1 when looking straight at the sun through the part, 0 with it behind you
@@ -404,12 +530,23 @@ local function step(): ()
 		end
 		if goal > 0.01 then
 			local sun: Vector3 = entry.part.CFrame:VectorToObjectSpace(toLight)
-			local match: number = if entry.paintedFor then entry.paintedFor:Dot(sun) else -2
+			local aim: Vector3 = sun -- what the group should be painted for
+			local turned: boolean = group.key ~= nil and hasTurned(entry.part, group)
+			if group.users > 1 then
+				aim = group.turn:VectorToObjectSpace(toLight)
+				if turned and not entry.left and not leaver then
+					leaver, leaverSun = entry, sun
+				end
+			elseif turned then
+				close(group) -- nobody else uses the image, so it can simply follow this part
+			end
+			-- A part that is leaving must not make the group repaint for it
+			local match: number = if group.paintedFor then group.paintedFor:Dot(if turned then aim else sun) else -2
 			if match < stalestMatch then
-				stalest, stalestSun, stalestMatch = entry, sun, match
+				stalest, stalestSun, stalestMatch = group, aim, match
 			end
 		end
-		if not entry.paintedFor then
+		if not group.paintedFor then
 			goal = 0 -- stays dark until its first image is ready
 		end
 		entry.shown += (goal - entry.shown) * (1 - math.exp(-(now - entry.updated) * FADE_SPEED))
@@ -420,8 +557,11 @@ local function step(): ()
 				Color3.new(entry.tint.R * colour.R, entry.tint.G * colour.G, entry.tint.B * colour.B)
 		end
 	end
-	if stalest then
-		paint(stalest, stalestSun) -- Roblox shows one changed image per frame, so there's no use doing more
+	-- Roblox shows one changed image per frame, so there's no use painting more
+	if leaver then
+		task.spawn(leave, leaver, leaverSun)
+	elseif stalest then
+		paint(stalest, stalestSun)
 	end
 end
 
