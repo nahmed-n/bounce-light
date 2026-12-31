@@ -6,7 +6,7 @@ It ray traces your map on the server and shows the result with ordinary `PointLi
 
 ![A room with two neon signs at night: Roblox lighting alone, with BounceLight, and with its FullBounces option](docs/demo-room-neon.gif)
 
-All three are the same plain blocks, camera path and lighting settings, recorded in Roblox Studio. No lights were placed by hand. `FullBounces` is an option for truer light indoors. There are [more recordings](docs/COMPARISON.md#see-it-moving), outdoors, in shade and in daylight, where the difference is gentler.
+All three are the same plain blocks, camera path and lighting settings, recorded in Roblox Studio. No lights were placed by hand. `FullBounces` gives truer light indoors, and is on unless you turn it off. There are [more recordings](docs/COMPARISON.md#see-it-moving), outdoors, in shade and in daylight, where the difference is gentler.
 
 ## Why use it?
 
@@ -42,8 +42,8 @@ There are two graphics figures because a chip with little to do slows down to sa
 | The server | 901 blocks | 3,604 blocks | 8,109 blocks |
 |---|---|---|---|
 | Triangles | 10,812 | 43,248 | 97,308 |
-| Setup, once | 0.5 s | 1.0 s | 1.5 s |
-| Setup with `FullBounces` | 0.6 s | 1.0 s | 1.7 s |
+| Setup, once | 0.9 s | 1.3 s | 2.0 s |
+| Setup with `FullBounces = false` | 0.6 s | 1.0 s | 1.6 s |
 | One update, when the sun moves | 0.10 s | 0.12 s | 0.15 s |
 
 Updates are spread over several frames, and the server's slowest frame during them was 20 ms. **These are from one laptop, not a phone or a live server.** You can [run the same test](bench/README.md#the-performance-test) on yours.
@@ -131,7 +131,7 @@ Lights reach 60 studs at most. They blend best when spacing is 24 or less, and B
 | `Height` | 0.7 x spacing, up to 16 | Studs above the ground |
 | `MaxLights` | 200 | Spacing grows to stay under this |
 | `Strength` | 1 | Brightness; 0.5 is half |
-| `FullBounces` | `false` | More accurate indoors, and darker there. Follows light past its first bounce, and checks which surfaces can see the sky |
+| `FullBounces` | `true` | Follows light past its first bounce, and checks which surfaces can see the sky and each other. `false` starts up sooner, but is less accurate and too bright indoors |
 | `Threads` | 4, or 1 for tiny maps | Each keeps its own copy of the map |
 | `MinPartSize` | 1 | Parts smaller than this, in studs, are skipped |
 | `Interval` | 1.5 | Seconds between checks for a changed sky |

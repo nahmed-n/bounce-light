@@ -31,6 +31,7 @@ end
 return function(actor: Actor, results: BindableEvent): ()
 	local worker: number = actor:GetAttribute("Worker") :: number
 	local world: BounceTracing.World? = nil
+	local places: { Vector3 } = {}
 	local probes: { BounceTracing.Probe | false } = {} -- false: stuck inside something
 
 	actor:BindToMessage("World", function(sent: BounceTracing.World): ()
@@ -40,6 +41,7 @@ return function(actor: Actor, results: BindableEvent): ()
 	-- Finds out what each probe can see. Values: whether it can be used.
 	actor:BindToMessageParallel("Look", function(turn: number, positions: { Vector3 }, checkSky: boolean): ()
 		local current: BounceTracing.World = assert(world, "no world yet")
+		places = positions
 		local usable: { boolean } = table.create(#positions, false)
 		local seconds: number = pace(#positions, function(i: number): ()
 			local at: Vector3 = positions[i]
@@ -52,10 +54,11 @@ return function(actor: Actor, results: BindableEvent): ()
 
 	-- Works out where each probe borrows light from. Values: one list per probe.
 	actor:BindToMessageParallel("Borrow", function(turn: number, grid: BounceTracing.Grid): ()
+		local current: BounceTracing.World = assert(world, "no world yet")
 		local lists: { { number } } = table.create(#probes)
 		local seconds: number = pace(#probes, function(i: number): ()
 			local probe: BounceTracing.Probe | false = probes[i]
-			lists[i] = if probe then BounceTracing.borrow(probe, grid) else {}
+			lists[i] = if probe then BounceTracing.borrow(current, probe, places[i], grid) else {}
 		end)
 		results:Fire(worker, turn, seconds, lists)
 	end)

@@ -37,6 +37,7 @@ export type Grid = {
 	countX: number,
 	countZ: number,
 	probes: { number }, -- cell -> probe, 0 for none; along z first
+	places: { Vector3 }, -- where each probe is
 }
 
 local RAYS_PER_PROBE: number = 128
@@ -137,17 +138,27 @@ function BounceTracing.look(world: World, x: number, y: number, z: number, check
 	return { samples = samples, sampleCount = count, sky = sky }
 end
 
+-- Whether nothing is between a surface and a probe
+local function canSee(scene: RayTracer.Scene, x: number, y: number, z: number, to: Vector3): boolean
+	-- The direction isn't shortened to 1 stud, so a distance of 1 is the whole way
+	local _, blocker: number = RayTracer.trace(scene, x, y, z, to.X - x, to.Y - y, to.Z - z, 1, true)
+	return blocker < 0
+end
+
 -- How much of the light at other probes comes back through the surfaces this one
 -- sees: probe, red, green, blue, probe, red, ... It never changes, so once will do.
-function BounceTracing.borrow(probe: Probe, grid: Grid): { number }
+-- A surface only borrows from probes it can see, so light can't pass through walls.
+function BounceTracing.borrow(world: World, probe: Probe, place: Vector3, grid: Grid): { number }
 	local samples: buffer = probe.samples
 	local slotOf: { [number]: number } = {}
 	local shares: { number } = {}
 	for i = 0, probe.sampleCount - 1 do
 		local at: number = i * SAMPLE_BYTES
 		-- The four probes around the surface, nearer ones counting for more
-		local cellX: number = (buffer.readf32(samples, at) - grid.x) / grid.pitchX - 0.5
-		local cellZ: number = (buffer.readf32(samples, at + 8) - grid.z) / grid.pitchZ - 0.5
+		local px: number, py: number, pz: number =
+			buffer.readf32(samples, at), buffer.readf32(samples, at + 4), buffer.readf32(samples, at + 8)
+		local cellX: number = (px - grid.x) / grid.pitchX - 0.5
+		local cellZ: number = (pz - grid.z) / grid.pitchZ - 0.5
 		local x: number, z: number = math.floor(cellX), math.floor(cellZ)
 		local near: { number }, weights: { number } = {}, {}
 		local total: number = 0
@@ -156,7 +167,9 @@ function BounceTracing.borrow(probe: Probe, grid: Grid): { number }
 			local weight: number = (1 - math.abs(cellX - cx)) * (1 - math.abs(cellZ - cz))
 			if weight > 0 and cx >= 0 and cz >= 0 and cx < grid.countX and cz < grid.countZ then
 				local other: number = grid.probes[cx * grid.countZ + cz + 1]
-				if other > 0 then
+				local from: Vector3? = grid.places[other]
+				-- It must see its own probe, because that is where it was seen from
+				if from and (from == place or canSee(world.scene, px, py, pz, from)) then
 					table.insert(near, other)
 					table.insert(weights, weight)
 					total += weight
