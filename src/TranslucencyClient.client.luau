@@ -49,7 +49,6 @@ type Entry = {
 	part: MeshPart,
 	masks: Masks,
 	image: EditableImage,
-	pixels: buffer,
 	paintedFor: Vector3?, -- the sun direction in the image now, as the part sees it
 	surface: SurfaceAppearance,
 	original: SurfaceAppearance?, -- put back when the part stops glowing
@@ -65,6 +64,7 @@ local entryOf: { [Instance]: Entry } = {}
 local loading: { [Instance]: boolean } = {}
 local allMasks: { [string]: Masks } = {}
 local pictures: { [string]: EditableImage } = {}
+local scratch: { [number]: buffer } = {} -- pixels per mask -> where paint mixes it before copying it out
 local warned: { [string]: boolean } = {}
 local nextEntry: number = 1
 
@@ -168,7 +168,9 @@ local function paint(entry: Entry, sun: Vector3): ()
 		starts[i] = if one then one.start else 0
 		weights[i] = if one then one.weight / total else 0
 	end
-	local values: buffer, pixels: buffer = masks.values, entry.pixels
+	local values: buffer = masks.values
+	local pixels: buffer = scratch[size] or buffer.create(size * 4)
+	scratch[size] = pixels
 	local a: number, b: number, c: number, d: number, e: number, f: number = table.unpack(starts)
 	local wa: number, wb: number, wc: number, wd: number, we: number, wf: number = table.unpack(weights)
 	for i = 0, size - 1 do
@@ -305,7 +307,6 @@ local function add(part: Instance): ()
 			part = part,
 			masks = masks,
 			image = image,
-			pixels = buffer.create(masks.size * masks.size * 4),
 			paintedFor = nil,
 			surface = surface,
 			original = original,
