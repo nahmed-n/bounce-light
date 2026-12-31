@@ -93,7 +93,7 @@ Set it to `nil` to switch it back on.
 | Draw calls | 7 | 80 |
 | Memory | | About 12 MB more |
 
-It stayed at 60 FPS. **Draw calls are the thing to watch**, because each glowing object is drawn on its own. On phones, start with a few objects and test.
+It stayed at 60 FPS. **Draw calls are the thing to watch**, because each glowing object is drawn on its own. On phones, start with a few objects and test. The [phone test](../phone-test/README.md) measures this for you.
 
 Each different mesh adds roughly 80 to 130 KB to your place, which players download when they join.
 

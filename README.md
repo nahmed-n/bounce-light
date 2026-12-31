@@ -135,7 +135,7 @@ The ray tracer is written in C++ and turned into strict, typed Luau by a small c
 
 ## Contributing
 
-Useful things to help with: timings from live servers and phones, terrain support, real shapes for balls and wedges, and lightmaps. Please include numbers from before and after with any speed change.
+Useful things to help with: timings from live servers and phones (there is a ready-made [phone test](phone-test/README.md)), terrain support, real shapes for balls and wedges, and lightmaps. Please include numbers from before and after with any speed change.
 
 ## Licence
 
