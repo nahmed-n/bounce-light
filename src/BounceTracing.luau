@@ -145,7 +145,8 @@ function BounceTracing.look(world: World, x: number, y: number, z: number, check
 		local distance: number, triangle: number = 0, 0
 		if known then
 			distance, triangle = buffer.readf64(known, ray * STILL_BYTES), buffer.readi32(known, ray * STILL_BYTES + 8)
-		else
+		end
+		if not known or (triangle >= 0 and RayTracer.isRemoved(scene, triangle)) then
 			distance, triangle = RayTracer.trace(scene, x, y, z, dx, dy, dz, MAX_DISTANCE, false)
 		end
 		local hit: Solid = world

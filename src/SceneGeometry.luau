@@ -28,6 +28,7 @@ export type Geometry = {
 	surfaces: { Surface },
 	triangleCount: number,
 	boxedMeshes: number, -- MeshParts that had no baked shape
+	parts: { BasePart }, -- in the order of surfaces
 	low: Vector3, -- the corners of everything traced
 	high: Vector3,
 }
@@ -246,6 +247,7 @@ function SceneGeometry.triangles(parts: { BasePart }, rest: () -> ()): Geometry
 		surfaces = surfaces,
 		triangleCount = triangleCount,
 		boxedMeshes = boxedMeshes,
+		parts = parts,
 		low = low,
 		high = high,
 	}
