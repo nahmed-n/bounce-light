@@ -29,12 +29,16 @@ local MOST_BLOCKERS: number = 4 -- see-through things one ray may pass
 local FADE_SPEED: number = 8 -- higher follows changes faster
 local FULL_GLOW: number = 2.5 -- emissive strength with the sun straight behind
 local FRONT_GLOW: number = 0.05 -- share left when the sun is behind the camera
+-- Roblox keeps another copy of the material for every new strength and tint, so smooth
+-- fades would fill the memory. Rounding to steps this fine doesn't show.
+local GLOW_STEPS: number = 32 -- per 1 of strength, and across the sunset colours
 local REPAINT_ANGLE: number = math.cos(math.rad(2)) -- how far the sun may move before repainting
 -- Parts share an image if their rotations round to the same numbers. Steps of 1/256
 -- keep them within 0.55 degrees of it, and a part that turns more than 1 degree away
 -- leaves. Both are well under the 2 degrees above, so one repaint suits every member.
 local TURN_STEPS: number = 256
 local LEAVE_ANGLE: number = math.cos(math.rad(1))
+local MOST_IDLE: number = 16 -- unused images kept for parts that come back, as new ones need new material copies
 local BLENDED: number = 6 -- masks mixed at once; at most this many are close enough to matter
 local MOONLIGHT: number = 0.12
 local SUN_COLOUR: Color3 = Color3.fromRGB(255, 240, 214)
@@ -71,6 +75,7 @@ type Entry = {
 	tint: Color3,
 	strength: number,
 	shown: number,
+	shownTint: Color3?, -- on the surface now
 	updated: number,
 	blockedBy: RaycastParams,
 }
@@ -79,6 +84,7 @@ local entries: { Entry } = {}
 local entryOf: { [Instance]: Entry } = {}
 local loading: { [Instance]: boolean } = {}
 local groups: { [string]: Group } = {}
+local idle: { Group } = {} -- groups with no parts left, oldest first
 local allMasks: { [string]: Masks } = {}
 local pictures: { [string]: EditableImage } = {}
 local scratch: { [number]: buffer } = {} -- pixels per mask -> where paint mixes it before copying it out
@@ -175,6 +181,10 @@ local function join(name: string, masks: Masks, part: MeshPart): Group
 	local group: Group = groups[key]
 		or { key = key, turn = turn, users = 0, masks = masks, image = nil, making = false, paintedFor = nil }
 	groups[key] = group
+	local at: number? = table.find(idle, group)
+	if at then
+		table.remove(idle, at)
+	end
 	group.users += 1
 	return group
 end
@@ -187,14 +197,25 @@ local function close(group: Group): ()
 	end
 end
 
+local function discard(group: Group): ()
+	close(group)
+	if group.image then
+		group.image:Destroy()
+		group.image = nil
+	end
+end
+
 local function release(group: Group): ()
 	group.users -= 1
-	if group.users == 0 then
-		close(group)
-		if group.image then
-			group.image:Destroy()
-			group.image = nil
+	if group.users > 0 then
+		return
+	elseif group.key and group.image then
+		table.insert(idle, group)
+		if #idle > MOST_IDLE then
+			discard(table.remove(idle, 1) :: Group)
 		end
+	else
+		discard(group)
 	end
 end
 
@@ -394,6 +415,7 @@ local function add(part: Instance): ()
 			tint = tintFor(part),
 			strength = if type(strength) == "number" then math.max(strength, 0) else 1,
 			shown = 0,
+			shownTint = nil,
 			updated = os.clock(),
 			blockedBy = ignore,
 		}
@@ -503,7 +525,8 @@ local function step(): ()
 	local toLight: Vector3 = if isDay then toSun else Lighting:GetMoonDirection()
 	local height: number = math.clamp(toLight.Y / 0.15, 0, 1) -- fades out at the horizon
 	local power: number = height * math.clamp(Lighting.Brightness / 3, 0, 2) * (if isDay then 1 else MOONLIGHT)
-	local colour: Color3 = if isDay then SUNSET:Lerp(SUN_COLOUR, math.clamp(toLight.Y / 0.4, 0, 1)) else MOON_COLOUR
+	local noon: number = math.round(math.clamp(toLight.Y / 0.4, 0, 1) * GLOW_STEPS) / GLOW_STEPS
+	local colour: Color3 = if isDay then SUNSET:Lerp(SUN_COLOUR, noon) else MOON_COLOUR
 	local camera: Camera? = Workspace.CurrentCamera
 	local eye: Vector3 = if camera then camera.CFrame.Position else Vector3.zero
 	local now: number = os.clock()
@@ -551,10 +574,14 @@ local function step(): ()
 		end
 		entry.shown += (goal - entry.shown) * (1 - math.exp(-(now - entry.updated) * FADE_SPEED))
 		entry.updated = now
-		if math.abs(entry.surface.EmissiveStrength - entry.shown) > 0.004 then
-			entry.surface.EmissiveStrength = entry.shown
-			entry.surface.EmissiveTint =
-				Color3.new(entry.tint.R * colour.R, entry.tint.G * colour.G, entry.tint.B * colour.B)
+		local strength: number = math.round(entry.shown * GLOW_STEPS) / GLOW_STEPS
+		if entry.surface.EmissiveStrength ~= strength then
+			entry.surface.EmissiveStrength = strength
+		end
+		local tint: Color3 = Color3.new(entry.tint.R * colour.R, entry.tint.G * colour.G, entry.tint.B * colour.B)
+		if strength > 0 and entry.shownTint ~= tint then
+			entry.surface.EmissiveTint = tint
+			entry.shownTint = tint
 		end
 	end
 	-- Roblox shows one changed image per frame, so there's no use painting more
@@ -578,6 +605,12 @@ local function switch(): ()
 	if isOff() then
 		while #entries > 0 do
 			remove(entries[#entries].part)
+		end
+		if script:GetAttribute(STOP_NAME) == true then -- it won't be back
+			for _, group: Group in idle do
+				discard(group)
+			end
+			table.clear(idle)
 		end
 	else
 		addAll()
