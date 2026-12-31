@@ -112,11 +112,12 @@ static Tree makeTree(std::vector<float>& shape) {
     std::vector<vec3> centres(count);
     std::vector<int> order(count);
     std::vector<Job> jobs(128);
+    std::vector<Pause> pause(1);
     Tree tree{std::vector<Node>(size_t(count) * 2), std::vector<Triangle>(count)};
     prepare(corners, {centres.data()}, {order.data()}, 0, count);
-    Progress progress = begin({jobs.data()}, count);
+    Progress progress = begin({jobs.data()}, {pause.data()}, count);
     while (progress.waiting > 0)
-        progress = buildSome(corners, {centres.data()}, {order.data()}, {tree.nodes.data()}, {jobs.data()},
+        progress = buildSome(corners, {centres.data()}, {order.data()}, {tree.nodes.data()}, {jobs.data()}, {pause.data()},
                              progress.waiting, progress.nodeCount, 5000);
     pack(corners, {order.data()}, {tree.triangles.data()}, 0, count);
     return tree;

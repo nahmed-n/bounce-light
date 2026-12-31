@@ -18,7 +18,8 @@ local NODE_BYTES: number = 32
 local TRIANGLE_BYTES: number = 36
 local JOB_BYTES: number = 12
 local JOBS: number = 128
-local STEP: number = 4000 -- triangles handled between rests
+local PAUSE_BYTES: number = 60
+local STEP: number = 4000 -- triangles visited between rests
 
 local RayTracer = {}
 
@@ -34,9 +35,10 @@ function RayTracer.build(corners: buffer, triangleCount: number, rest: () -> ())
 		Bvh.prepare(corners, centres, order, from, math.min(from + STEP, triangleCount))
 		rest()
 	end
-	local waiting: number, nodeCount: number = Bvh.begin(jobs, triangleCount)
+	local pause: buffer = buffer.create(PAUSE_BYTES)
+	local waiting: number, nodeCount: number = Bvh.begin(jobs, pause, triangleCount)
 	while waiting > 0 do
-		waiting, nodeCount = Bvh.buildSome(corners, centres, order, nodes, jobs, waiting, nodeCount, STEP)
+		waiting, nodeCount = Bvh.buildSome(corners, centres, order, nodes, jobs, pause, waiting, nodeCount, STEP)
 		rest()
 	end
 	local triangles: buffer = buffer.create(room * TRIANGLE_BYTES)

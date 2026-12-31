@@ -90,10 +90,11 @@ return function(): string
 	local started: number = os.clock()
 	local centres: buffer = buffer.create(TRIANGLES * 12)
 	local jobs: buffer = buffer.create(128 * 12)
+	local pause: buffer = buffer.create(60)
 	Bvh.prepare(corners, centres, order, 0, TRIANGLES)
-	local waiting: number, nodeCount: number = Bvh.begin(jobs, TRIANGLES)
+	local waiting: number, nodeCount: number = Bvh.begin(jobs, pause, TRIANGLES)
 	while waiting > 0 do
-		waiting, nodeCount = Bvh.buildSome(corners, centres, order, nodes, jobs, waiting, nodeCount, 5000)
+		waiting, nodeCount = Bvh.buildSome(corners, centres, order, nodes, jobs, pause, waiting, nodeCount, 5000)
 	end
 	Bvh.pack(corners, order, triangles, 0, TRIANGLES)
 	local buildTime: number = os.clock() - started
