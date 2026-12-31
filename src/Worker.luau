@@ -5,6 +5,9 @@
 local RunService = game:GetService("RunService")
 
 local BounceTracing = require(script.Parent.BounceTracing)
+local RayTracer = require(script.Parent.RayTracer)
+
+local STRETCH: number = 2000 -- triangles looked at between checks of the clock
 
 -- Runs work(i) for each i in parallel, for up to budget seconds a frame. Ends in serial.
 local function pace(budget: number, count: number, work: (number) -> ()): number
@@ -76,6 +79,30 @@ return function(actor: Actor, results: BindableEvent): ()
 			end
 		end)
 		results:Fire(worker, turn, seconds, light)
+	end)
+
+	-- Takes parts out of the still map, because they have been tagged as moving since
+	-- it was read. Values: the corners of where they were.
+	actor:BindToMessageParallel("Lift", function(turn: number, lifted: { number }): ()
+		local current: BounceTracing.World = assert(world, "no world yet")
+		local gone: { [number]: boolean } = {}
+		for _, surface: number in lifted do
+			gone[surface] = true
+		end
+		local low: Vector3 = Vector3.one * math.huge
+		local high: Vector3 = -low
+		local count: number = current.scene.triangleCount
+		local seconds: number = pace(budget, math.ceil(count / STRETCH), function(i: number): ()
+			local a: Vector3, b: Vector3 = RayTracer.remove(
+				current.scene,
+				current.surfaceOf,
+				gone,
+				(i - 1) * STRETCH,
+				math.min(i * STRETCH, count)
+			)
+			low, high = low:Min(a), high:Max(b)
+		end)
+		results:Fire(worker, turn, seconds, { low = low, high = high })
 	end)
 
 	-- Takes in moving parts that have changed, and redoes only what that affects.

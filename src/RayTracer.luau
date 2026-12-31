@@ -101,4 +101,51 @@ function RayTracer.sourceTriangle(scene: Scene, triangle: number): number
 	return buffer.readi32(scene.order, triangle * 4)
 end
 
+-- Takes some surfaces' triangles out of a finished scene, by shrinking each to a
+-- point that no ray can hit. Does one stretch of the triangles, and returns the
+-- corners of what it took out, or huge ones the wrong way round if that was nothing.
+function RayTracer.remove(
+	scene: Scene,
+	surfaceOf: buffer,
+	gone: { [number]: boolean },
+	from: number,
+	to: number
+): (Vector3, Vector3)
+	local low: Vector3 = Vector3.one * math.huge
+	local high: Vector3 = -low
+	for triangle = from, to - 1 do
+		if gone[buffer.readu16(surfaceOf, buffer.readi32(scene.order, triangle * 4) * 2)] then
+			local at: number = triangle * TRIANGLE_BYTES
+			local corner: Vector3 = Vector3.new(
+				buffer.readf32(scene.triangles, at),
+				buffer.readf32(scene.triangles, at + 4),
+				buffer.readf32(scene.triangles, at + 8)
+			)
+			low, high = low:Min(corner), high:Max(corner)
+			for edge = at + 12, at + 24, 12 do
+				local point: Vector3 = corner
+					+ Vector3.new(
+						buffer.readf32(scene.triangles, edge),
+						buffer.readf32(scene.triangles, edge + 4),
+						buffer.readf32(scene.triangles, edge + 8)
+					)
+				low, high = low:Min(point), high:Max(point)
+			end
+			buffer.fill(scene.triangles, at + 12, 0, 24)
+		end
+	end
+	return low, high
+end
+
+-- Whether remove() has taken a triangle out
+function RayTracer.isRemoved(scene: Scene, triangle: number): boolean
+	local at: number = triangle * TRIANGLE_BYTES + 12
+	for offset = 0, 20, 4 do
+		if buffer.readf32(scene.triangles, at + offset) ~= 0 then
+			return false
+		end
+	end
+	return true
+end
+
 return RayTracer

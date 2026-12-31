@@ -347,16 +347,27 @@ function BounceLight.start(options: Options?): Run
 	}
 
 	local poses: { [BasePart]: Pose } = {}
+	local stillIndex: { [BasePart]: number } = {} -- parts in the still map -> their surface
+	for i, part: BasePart in geometry.parts do
+		stillIndex[part] = i
+	end
+	local warned: boolean = false
 
 	-- Looks at the moving parts again. Returns boxes around those that changed, as
 	-- they were and as they are, and the parts' new triangles; or nil if none did.
-	local function readMoving(): ({ Vector3 }?, BounceTracing.Solid?)
+	-- Also returns parts that were tagged too late to be left out of the still map.
+	local function readMoving(): ({ Vector3 }?, BounceTracing.Solid?, { BasePart })
 		local parts: { BasePart } = SceneGeometry.movingParts(map)
 		local boxes: { Vector3 } = {}
 		local now: { [BasePart]: Pose } = {}
+		local late: { BasePart } = {}
 		for _, part: BasePart in parts do
 			local pose: Pose = { frame = part.CFrame, size = part.Size, colour = part.Color, material = part.Material }
 			local before: Pose? = poses[part]
+			if stillIndex[part] then
+				table.insert(late, part)
+				addBox(boxes, pose)
+			end
 			if before and isSamePose(before, pose) then
 				now[part] = before
 			else
@@ -373,16 +384,20 @@ function BounceLight.start(options: Options?): Run
 			end
 		end
 		if #boxes == 0 then
-			return nil, nil
+			return nil, nil, late
 		end
 		poses = now
 		local function noRest(): () end
 		local shape: SceneGeometry.Geometry = SceneGeometry.triangles(parts, noRest)
+		if shape.boxedMeshes > 0 and not warned then
+			warned = true
+			warn("[BounceLight] Some moving meshes are traced as boxes; run BakeMeshes to use their real shape")
+		end
 		return boxes, {
 			scene = RayTracer.build(shape.corners, shape.triangleCount, noRest),
 			surfaceOf = shape.surfaceOf,
 			surfaces = shape.surfaces,
-		}
+		}, late
 	end
 	local _, moving: BounceTracing.Solid? = readMoving()
 	world.moving = moving
@@ -566,9 +581,26 @@ function BounceLight.start(options: Options?): Run
 	-- Follows moving parts, if any have changed
 	local function move(sky: Sky): boolean
 		local began: number = os.clock()
-		local boxes: { Vector3 }?, solid: BounceTracing.Solid? = readMoving()
+		local boxes: { Vector3 }?, solid: BounceTracing.Solid?, late: { BasePart } = readMoving()
 		if not boxes then
 			return true
+		end
+		if #late > 0 then
+			local lifted: { number } = {}
+			for i, part: BasePart in late do
+				lifted[i] = stillIndex[part]
+				stillIndex[part] = nil
+			end
+			local turn: number = nextTurn(team)
+			for _, actor: Actor in team.actors do
+				actor:SendMessage("Lift", turn, lifted)
+			end
+			if not collect(team) then
+				return false
+			end
+			local was: { low: Vector3, high: Vector3 } = team.answers[1].values
+			table.insert(boxes, was.low - Vector3.one * 0.1)
+			table.insert(boxes, was.high + Vector3.one * 0.1)
 		end
 		local turn: number = nextTurn(team)
 		for _, actor: Actor in team.actors do
@@ -638,6 +670,7 @@ function BounceLight.start(options: Options?): Run
 			end
 		end
 		table.clear(lights)
+		table.clear(stillIndex)
 	end
 	return run
 end

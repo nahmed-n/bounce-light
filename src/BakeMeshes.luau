@@ -59,7 +59,11 @@ return function(map: Instance): string
 	local packed: { [string]: buffer } = {}
 	local skipped: { [string]: boolean } = {}
 	local meshCount: number, skippedCount: number, totalBytes: number = 0, 0, 4
-	for _, part: BasePart in SceneGeometry.parts(map, 0) do
+	local parts: { BasePart } = SceneGeometry.parts(map, 0)
+	for _, part: BasePart in SceneGeometry.movingParts(map) do
+		table.insert(parts, part)
+	end
+	for _, part: BasePart in parts do
 		if not part:IsA("MeshPart") or part.MeshId == "" or packed[part.MeshId] or skipped[part.MeshId] then
 			continue
 		end

@@ -359,16 +359,27 @@ function BounceLight.start(options: Options?): Run
 	}
 
 	local poses: { [BasePart]: Pose } = {}
+	local stillIndex: { [BasePart]: number } = {} -- parts in the still map -> their surface
+	for i, part: BasePart in geometry.parts do
+		stillIndex[part] = i
+	end
+	local warned: boolean = false
 
 	-- Looks at the moving parts again. Returns boxes around those that changed, as
 	-- they were and as they are, and the parts' new triangles; or nil if none did.
-	local function readMoving(): ({ Vector3 }?, BounceTracing.Solid?)
+	-- Also returns parts that were tagged too late to be left out of the still map.
+	local function readMoving(): ({ Vector3 }?, BounceTracing.Solid?, { BasePart })
 		local parts: { BasePart } = SceneGeometry.movingParts(map)
 		local boxes: { Vector3 } = {}
 		local now: { [BasePart]: Pose } = {}
+		local late: { BasePart } = {}
 		for _, part: BasePart in parts do
 			local pose: Pose = { frame = part.CFrame, size = part.Size, colour = part.Color, material = part.Material }
 			local before: Pose? = poses[part]
+			if stillIndex[part] then
+				table.insert(late, part)
+				addBox(boxes, pose)
+			end
 			if before and isSamePose(before, pose) then
 				now[part] = before
 			else
@@ -385,16 +396,20 @@ function BounceLight.start(options: Options?): Run
 			end
 		end
 		if #boxes == 0 then
-			return nil, nil
+			return nil, nil, late
 		end
 		poses = now
 		local function noRest(): () end
 		local shape: SceneGeometry.Geometry = SceneGeometry.triangles(parts, noRest)
+		if shape.boxedMeshes > 0 and not warned then
+			warned = true
+			warn("[BounceLight] Some moving meshes are traced as boxes; run BakeMeshes to use their real shape")
+		end
 		return boxes, {
 			scene = RayTracer.build(shape.corners, shape.triangleCount, noRest),
 			surfaceOf = shape.surfaceOf,
 			surfaces = shape.surfaces,
-		}
+		}, late
 	end
 	local _, moving: BounceTracing.Solid? = readMoving()
 	world.moving = moving
@@ -578,9 +593,26 @@ function BounceLight.start(options: Options?): Run
 	-- Follows moving parts, if any have changed
 	local function move(sky: Sky): boolean
 		local began: number = os.clock()
-		local boxes: { Vector3 }?, solid: BounceTracing.Solid? = readMoving()
+		local boxes: { Vector3 }?, solid: BounceTracing.Solid?, late: { BasePart } = readMoving()
 		if not boxes then
 			return true
+		end
+		if #late > 0 then
+			local lifted: { number } = {}
+			for i, part: BasePart in late do
+				lifted[i] = stillIndex[part]
+				stillIndex[part] = nil
+			end
+			local turn: number = nextTurn(team)
+			for _, actor: Actor in team.actors do
+				actor:SendMessage("Lift", turn, lifted)
+			end
+			if not collect(team) then
+				return false
+			end
+			local was: { low: Vector3, high: Vector3 } = team.answers[1].values
+			table.insert(boxes, was.low - Vector3.one * 0.1)
+			table.insert(boxes, was.high + Vector3.one * 0.1)
 		end
 		local turn: number = nextTurn(team)
 		for _, actor: Actor in team.actors do
@@ -650,6 +682,7 @@ function BounceLight.start(options: Options?): Run
 			end
 		end
 		table.clear(lights)
+		table.clear(stillIndex)
 	end
 	return run
 end
@@ -734,7 +767,11 @@ return function(map: Instance): string
 	local packed: { [string]: buffer } = {}
 	local skipped: { [string]: boolean } = {}
 	local meshCount: number, skippedCount: number, totalBytes: number = 0, 0, 4
-	for _, part: BasePart in SceneGeometry.parts(map, 0) do
+	local parts: { BasePart } = SceneGeometry.parts(map, 0)
+	for _, part: BasePart in SceneGeometry.movingParts(map) do
+		table.insert(parts, part)
+	end
+	for _, part: BasePart in parts do
 		if not part:IsA("MeshPart") or part.MeshId == "" or packed[part.MeshId] or skipped[part.MeshId] then
 			continue
 		end
@@ -1068,7 +1105,8 @@ function BounceTracing.look(world: World, x: number, y: number, z: number, check
 		local distance: number, triangle: number = 0, 0
 		if known then
 			distance, triangle = buffer.readf64(known, ray * STILL_BYTES), buffer.readi32(known, ray * STILL_BYTES + 8)
-		else
+		end
+		if not known or (triangle >= 0 and RayTracer.isRemoved(scene, triangle)) then
 			distance, triangle = RayTracer.trace(scene, x, y, z, dx, dy, dz, MAX_DISTANCE, false)
 		end
 		local hit: Solid = world
@@ -2314,6 +2352,53 @@ function RayTracer.sourceTriangle(scene: Scene, triangle: number): number
 	return buffer.readi32(scene.order, triangle * 4)
 end
 
+-- Takes some surfaces' triangles out of a finished scene, by shrinking each to a
+-- point that no ray can hit. Does one stretch of the triangles, and returns the
+-- corners of what it took out, or huge ones the wrong way round if that was nothing.
+function RayTracer.remove(
+	scene: Scene,
+	surfaceOf: buffer,
+	gone: { [number]: boolean },
+	from: number,
+	to: number
+): (Vector3, Vector3)
+	local low: Vector3 = Vector3.one * math.huge
+	local high: Vector3 = -low
+	for triangle = from, to - 1 do
+		if gone[buffer.readu16(surfaceOf, buffer.readi32(scene.order, triangle * 4) * 2)] then
+			local at: number = triangle * TRIANGLE_BYTES
+			local corner: Vector3 = Vector3.new(
+				buffer.readf32(scene.triangles, at),
+				buffer.readf32(scene.triangles, at + 4),
+				buffer.readf32(scene.triangles, at + 8)
+			)
+			low, high = low:Min(corner), high:Max(corner)
+			for edge = at + 12, at + 24, 12 do
+				local point: Vector3 = corner
+					+ Vector3.new(
+						buffer.readf32(scene.triangles, edge),
+						buffer.readf32(scene.triangles, edge + 4),
+						buffer.readf32(scene.triangles, edge + 8)
+					)
+				low, high = low:Min(point), high:Max(point)
+			end
+			buffer.fill(scene.triangles, at + 12, 0, 24)
+		end
+	end
+	return low, high
+end
+
+-- Whether remove() has taken a triangle out
+function RayTracer.isRemoved(scene: Scene, triangle: number): boolean
+	local at: number = triangle * TRIANGLE_BYTES + 12
+	for offset = 0, 20, 4 do
+		if buffer.readf32(scene.triangles, at + offset) ~= 0 then
+			return false
+		end
+	end
+	return true
+end
+
 return RayTracer
 ]]></ProtectedString></Properties></Item>
 <Item class="ModuleScript" referent="R7"><Properties><string name="Name">SceneGeometry</string><ProtectedString name="Source"><![CDATA[--!strict
@@ -2346,6 +2431,7 @@ export type Geometry = {
 	surfaces: { Surface },
 	triangleCount: number,
 	boxedMeshes: number, -- MeshParts that had no baked shape
+	parts: { BasePart }, -- in the order of surfaces
 	low: Vector3, -- the corners of everything traced
 	high: Vector3,
 }
@@ -2564,6 +2650,7 @@ function SceneGeometry.triangles(parts: { BasePart }, rest: () -> ()): Geometry
 		surfaces = surfaces,
 		triangleCount = triangleCount,
 		boxedMeshes = boxedMeshes,
+		parts = parts,
 		low = low,
 		high = high,
 	}
@@ -2582,6 +2669,9 @@ return SceneGeometry
 local RunService = game:GetService("RunService")
 
 local BounceTracing = require(script.Parent.BounceTracing)
+local RayTracer = require(script.Parent.RayTracer)
+
+local STRETCH: number = 2000 -- triangles looked at between checks of the clock
 
 -- Runs work(i) for each i in parallel, for up to budget seconds a frame. Ends in serial.
 local function pace(budget: number, count: number, work: (number) -> ()): number
@@ -2653,6 +2743,30 @@ return function(actor: Actor, results: BindableEvent): ()
 			end
 		end)
 		results:Fire(worker, turn, seconds, light)
+	end)
+
+	-- Takes parts out of the still map, because they have been tagged as moving since
+	-- it was read. Values: the corners of where they were.
+	actor:BindToMessageParallel("Lift", function(turn: number, lifted: { number }): ()
+		local current: BounceTracing.World = assert(world, "no world yet")
+		local gone: { [number]: boolean } = {}
+		for _, surface: number in lifted do
+			gone[surface] = true
+		end
+		local low: Vector3 = Vector3.one * math.huge
+		local high: Vector3 = -low
+		local count: number = current.scene.triangleCount
+		local seconds: number = pace(budget, math.ceil(count / STRETCH), function(i: number): ()
+			local a: Vector3, b: Vector3 = RayTracer.remove(
+				current.scene,
+				current.surfaceOf,
+				gone,
+				(i - 1) * STRETCH,
+				math.min(i * STRETCH, count)
+			)
+			low, high = low:Min(a), high:Max(b)
+		end)
+		results:Fire(worker, turn, seconds, { low = low, high = high })
 	end)
 
 	-- Takes in moving parts that have changed, and redoes only what that affects.

@@ -166,6 +166,8 @@ door:AddTag("BounceLightMoving")
 
 The light follows when a tagged part moves, turns, resizes, changes colour or material, fades out, appears or is destroyed. It needn't be anchored. In our tests the light caught up in 0.1 to 0.4 seconds, and the server kept to 60 FPS.
 
+- **Tag it before the game starts if you can.** You can also tag a part later, which takes a little longer the first time.
+- **For a mesh, [bake](#3-bake-your-meshes) after tagging it.** Otherwise it is traced as a box.
 - **Move it on the server.** A door that a `LocalScript` moves stays where it was, as far as the light knows.
 - **Tag things that move now and then**, not ones that never stop. While something moves, the light is worked out again and again.
 - **Keep it to a few.** Tagged parts are checked ten times a second.
