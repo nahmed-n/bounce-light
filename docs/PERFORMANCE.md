@@ -19,6 +19,17 @@ Measured in Roblox Studio 0.751, on one Windows laptop with an NVIDIA RTX 2000 A
 - An earlier test gave 0.7 ms for 89 lights. It didn't record the chip's speed, so it can't be compared with these.
 - A phone's graphics chip is much slower. If phones struggle, lower `MaxLights` or light a smaller area.
 
+### With shorter ranges
+
+Lights now reach 1.5 times their spacing instead of 2.6 times, and are brighter to match. The same test on the same day, in a wider 2090 x 1124 window, so compare these with each other and not with the table above:
+
+| Added by the lights | Longer range | Shorter range |
+|---|---|---|
+| Street view, chip busy | 2.15 +- 0.10 ms | 0.89 +- 0.07 ms |
+| Street view, chip nearly idle | 1.75 +- 0.04 ms | 0.84 +- 0.03 ms |
+| Overhead view, chip busy | 1.04 +- 0.03 ms | 0.53 +- 0.02 ms |
+| Overhead view, chip nearly idle | 1.03 +- 0.04 ms | 0.39 +- 0.03 ms |
+
 ## The server
 
 | Map | Triangles | Lights | Threads | Setup | Slowest frame in setup | One update |

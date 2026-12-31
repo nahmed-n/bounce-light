@@ -29,14 +29,14 @@ local PHASES: { Phase } = {
 	{ name = "25 glowing", objects = 25, glow = true, bounce = false, sunMoves = false },
 	{ name = "100 turned", objects = 100, glow = true, bounce = false, sunMoves = false, turned = true },
 	{ name = "Range 60", objects = 100, glow = false, bounce = true, sunMoves = false, range = 60 },
-	{ name = "Range 57", objects = 100, glow = false, bounce = true, sunMoves = false, range = 57 },
-	{ name = "Range 54", objects = 100, glow = false, bounce = true, sunMoves = false, range = 54 },
+	{ name = "Range 48", objects = 100, glow = false, bounce = true, sunMoves = false, range = 48 },
+	{ name = "Range 36", objects = 100, glow = false, bounce = true, sunMoves = false, range = 36 },
 }
 local ROUNDS: number = 2
 local SETTLE: number = 3.5 -- seconds before measuring, so new images can load
 local MEASURE: number = 4
 local CLOCK: number = 16.4
-local PITCH: number = 24 -- studs between the second set of lights
+local HEIGHT: number = 16 -- of the second set of lights, in studs
 local VIEW: CFrame = CFrame.lookAt(Vector3.new(50, 12, 0), Vector3.new(0, 1, 0))
 
 local player: Player = Players.LocalPlayer :: Player
@@ -53,9 +53,9 @@ local function setGlow(on: boolean): ()
 	player:SetAttribute("TranslucencyOff", if on then nil else true)
 end
 
--- How BounceLight dims lights that overlap more; the same formula as start()
+-- How BounceLight dims lights that reach further; floorLight() in the package
 local function scaleFor(range: number): number
-	return 1 / (1 + 0.79 * math.max(range / PITCH - 1.05, 0))
+	return 1 / ((0.864 * range) ^ 0.842 - HEIGHT ^ 0.842)
 end
 
 local function setLight(light: PointLight): ()

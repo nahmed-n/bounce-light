@@ -1,26 +1,20 @@
 """Estimates what a shorter light range does to the floor under a grid of lights.
 
-    python engine/tests/range_model.py            the tables
-    python engine/tests/range_model.py --source   also check that src/init.luau
-                                                  still gives 29b9955's range and scale
+    python engine/tests/range_model.py
+
+It models the ranges used up to commit d5779d7: 2.6 times the spacing, up to 60.
+The package has since moved to shorter ones.
 
 Roblox doesn't publish its falloff curve, so this tries several and reports the
 spread. It is a warning of what to look for in Studio, not a prediction. The floor
 is flat and endless, with equal lights, no walls and no tone mapping.
-
---source evaluates the Luau expressions as Python. It doesn't run Luau, and it is
-meant to fail once RANGE_CAP is lowered on purpose.
 """
 import math
-import pathlib
-import re
-import subprocess
 import sys
 
 BASE = 60
 CAPS = (60, 57, 54)
 FLAG = 2.0  # points of extra ripple
-BEFORE = "29b9955"
 
 # Brightness at a fraction u of the range, and distance d in studs. All reach 0 at u = 1.
 CURVES = {
@@ -32,7 +26,7 @@ CURVES = {
 }
 
 
-# These three copy src/init.luau
+# These three copy src/init.luau as it was then
 def height_for(spacing):
     return min(spacing * 0.7, 16)
 
@@ -187,54 +181,10 @@ def cost():
             print(f"  {cap}, if cost follows {name:<12} saves {saved:.3f} ms, leaving {total:.3f} ms: {verdict} the target")
 
 
-def formulas(source):
-    """Range, scale and warning as functions of spacing, read from the Luau text."""
-    values = {n: float(v) for n, v in re.findall(r"^local ([A-Z_]+): number = ([\d.]+)", source, re.M)}
-    values.update(min=min, max=max, strength=1.0)
-    found = []
-    for pattern in (r"local range: number = (.+)", r"local scale: number = (.+)", r"if (spacing > \w+) then"):
-        matches = re.findall(pattern, source)
-        assert len(matches) == 1, f"expected one match for {pattern}, found {len(matches)}"
-        found.append(compile(matches[0].replace("math.", ""), "init.luau", "eval"))
-
-    def run(spacing):
-        names = dict(values, spacing=float(spacing))
-        names["range"] = eval(found[0], names)
-        return names["range"], eval(found[1], names), eval(found[2], names)
-
-    return run
-
-
-def source_check():
-    print(f"\nsrc/init.luau against {BEFORE}, spacing 10 to 80")
-    root = pathlib.Path(__file__).resolve().parents[2]
-    now = (root / "src/init.luau").read_text(encoding="utf-8")
-    old = subprocess.run(["git", "-C", str(root), "show", f"{BEFORE}:src/init.luau"],
-                         capture_output=True, check=True).stdout.decode("utf-8")
-    before, after = formulas(old), formulas(now)
-    pairs = [(before(s), after(s)) for s in range(10, 81)]
-    for i, name in enumerate(("range", "scale")):
-        worst = max(abs(a[i] - b[i]) for a, b in pairs)
-        check(name, worst == 0, f"largest difference {worst} over {len(pairs)} spacings")
-    check("warning", all(a[2] == b[2] for a, b in pairs), "same spacings warn")
-    model = max(max(abs(b[0] - range_for(s, 60)), abs(b[1] - scale_for(s, b[0])))
-                for s, (_, b) in zip(range(10, 81), pairs))
-    check("this model's copy", model == 0, f"largest difference {model}")
-    # Lowering the cap must move the range and leave the warning alone
-    lowered, count = re.subn(r"(local RANGE_CAP: number = )\d+", r"\g<1>54", now)
-    assert count == 1
-    trial = [formulas(lowered)(s) for s in range(10, 81)]
-    moved = [s for s, t, (a, _) in zip(range(10, 81), trial, pairs) if t[0] != a[0]]
-    check("a trial cap of 54", moved == list(range(21, 81)) and all(t[2] == a[2] for t, (a, _) in zip(trial, pairs)),
-          f"moves the range from spacing {moved[0]} up, same spacings warn")
-
-
 arithmetic()
 accuracy()
 tables()
 clipping()
 cost()
-if "--source" in sys.argv:
-    source_check()
 print(f"\n{'FAILED: ' + ', '.join(failures) if failures else 'All checks passed'}")
 sys.exit(bool(failures))
