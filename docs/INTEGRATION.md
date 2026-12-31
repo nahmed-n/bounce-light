@@ -20,6 +20,7 @@ flowchart LR
 | Has a day and night cycle | [Day and night](#day-and-night) |
 | Has its own sun or sky system | [Your own sky](#your-own-sky) |
 | Loads different maps or rounds | [Maps that change](#maps-that-change) |
+| Has doors, shutters or walls that break | [Doors and other moving parts](#doors-and-other-moving-parts) |
 | Wants leaves, candles or ears to glow against the sun | [Light through thin objects](TRANSLUCENCY.md) |
 | Has its own lighting code and only needs the ray tracer | [Using the ray tracer directly](#using-the-ray-tracer-directly) |
 
@@ -35,7 +36,8 @@ Download [`BounceLight.rbxm`](../BounceLight.rbxm) and drag it into `ServerScrip
 
 - Put your map in one folder or model, such as `workspace.Map`. This stops BounceLight tracing things that aren't scenery.
 - Make sure scenery is **anchored**. Unanchored parts are skipped.
-- Tag anything it should ignore with `BounceLightIgnore`, such as doors that open. Tagging a model or folder covers everything inside.
+- Tag anything it should ignore with `BounceLightIgnore`, such as a player's props. Tagging a model or folder covers everything inside.
+- Tag doors and other parts that move now and then with [`BounceLightMoving`](#doors-and-other-moving-parts).
 
 ### 3. Bake your meshes
 
@@ -153,6 +155,21 @@ end
 ```
 
 Setup takes well under a second for small maps and a few seconds for large, detailed ones. `start` waits until it's ready, so use `task.spawn` if your game shouldn't wait. Always call `Stop` when you're finished: deleting the script that started it leaves the lights behind.
+
+## Doors and other moving parts
+
+Give the part, or the model it is in, the tag `BounceLightMoving`. It must be inside `Map`. There is nothing else to do:
+
+```lua
+door:AddTag("BounceLightMoving")
+```
+
+The light follows when a tagged part moves, turns, resizes, changes colour or material, fades out, appears or is destroyed. It needn't be anchored. In our tests the light caught up in 0.1 to 0.4 seconds, and the server kept to 60 FPS.
+
+- **Move it on the server.** A door that a `LocalScript` moves stays where it was, as far as the light knows.
+- **Tag things that move now and then**, not ones that never stop. While something moves, the light is worked out again and again.
+- **Keep it to a few.** Tagged parts are checked ten times a second.
+- **Lights don't move.** They are placed when it starts, as if tagged parts weren't there. One that a part moves over goes dark until the part moves away.
 
 ## A quality setting for players
 

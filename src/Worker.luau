@@ -6,16 +6,14 @@ local RunService = game:GetService("RunService")
 
 local BounceTracing = require(script.Parent.BounceTracing)
 
-local FRAME_BUDGET: number = 0.002 -- seconds of tracing per frame on each thread
-
--- Runs work(i) for each i in parallel, a little each frame. Ends in serial.
-local function pace(count: number, work: (number) -> ()): number
+-- Runs work(i) for each i in parallel, for up to budget seconds a frame. Ends in serial.
+local function pace(budget: number, count: number, work: (number) -> ()): number
 	local busy: number = 0
 	local started: number = os.clock()
 	for i = 1, count do
 		work(i)
 		local spent: number = os.clock() - started
-		if spent > FRAME_BUDGET and i < count then
+		if spent > budget and i < count then
 			busy += spent
 			task.synchronize()
 			RunService.Heartbeat:Wait()
@@ -30,9 +28,12 @@ end
 
 return function(actor: Actor, results: BindableEvent): ()
 	local worker: number = actor:GetAttribute("Worker") :: number
+	local budget: number = actor:GetAttribute("Budget") :: number
 	local world: BounceTracing.World? = nil
 	local places: { Vector3 } = {}
 	local probes: { BounceTracing.Probe | false } = {} -- false: stuck inside something
+	local cells: BounceTracing.Grid? = nil
+	local light: { number } = {} -- at each probe: red, green, blue, red, ...
 
 	actor:BindToMessage("World", function(sent: BounceTracing.World): ()
 		world = sent
@@ -43,7 +44,7 @@ return function(actor: Actor, results: BindableEvent): ()
 		local current: BounceTracing.World = assert(world, "no world yet")
 		places = positions
 		local usable: { boolean } = table.create(#positions, false)
-		local seconds: number = pace(#positions, function(i: number): ()
+		local seconds: number = pace(budget, #positions, function(i: number): ()
 			local at: Vector3 = positions[i]
 			local probe: BounceTracing.Probe? = BounceTracing.look(current, at.X, at.Y, at.Z, checkSky)
 			probes[i] = probe or false
@@ -55,8 +56,9 @@ return function(actor: Actor, results: BindableEvent): ()
 	-- Works out where each probe borrows light from. Values: one list per probe.
 	actor:BindToMessageParallel("Borrow", function(turn: number, grid: BounceTracing.Grid): ()
 		local current: BounceTracing.World = assert(world, "no world yet")
+		cells = grid
 		local lists: { { number } } = table.create(#probes)
-		local seconds: number = pace(#probes, function(i: number): ()
+		local seconds: number = pace(budget, #probes, function(i: number): ()
 			local probe: BounceTracing.Probe | false = probes[i]
 			lists[i] = if probe then BounceTracing.borrow(current, probe, places[i], grid) else {}
 		end)
@@ -66,8 +68,8 @@ return function(actor: Actor, results: BindableEvent): ()
 	-- Works out the light at each probe. Values: red, green, blue, red, green, ...
 	actor:BindToMessageParallel("Gather", function(turn: number, sky: BounceTracing.Sky): ()
 		local current: BounceTracing.World = assert(world, "no world yet")
-		local light: { number } = table.create(#probes * 3, 0)
-		local seconds: number = pace(#probes, function(i: number): ()
+		light = table.create(#probes * 3, 0)
+		local seconds: number = pace(budget, #probes, function(i: number): ()
 			local probe: BounceTracing.Probe | false = probes[i]
 			if probe then
 				light[i * 3 - 2], light[i * 3 - 1], light[i * 3] = BounceTracing.gather(current, probe, sky)
@@ -75,6 +77,37 @@ return function(actor: Actor, results: BindableEvent): ()
 		end)
 		results:Fire(worker, turn, seconds, light)
 	end)
+
+	-- Takes in moving parts that have changed, and redoes only what that affects.
+	-- Values: the light at every probe, and the probes that now borrow differently.
+	actor:BindToMessageParallel(
+		"Move",
+		function(turn: number, moving: BounceTracing.Solid, boxes: { Vector3 }, sky: BounceTracing.Sky): ()
+			local current: BounceTracing.World = assert(world, "no world yet")
+			current.moving = moving
+			local relinked: { { index: number, list: { number } } } = {}
+			local seconds: number = pace(budget, #probes, function(i: number): ()
+				local probe: BounceTracing.Probe | false = probes[i]
+				if not probe then
+					return
+				end
+				local at: Vector3 = places[i]
+				local newView: boolean, newLinks: boolean, newLight: boolean =
+					BounceTracing.affected(current, probe, at, cells, boxes, sky)
+				if newView then
+					probe = BounceTracing.look(current, at.X, at.Y, at.Z, probe.sky ~= nil, probe) or probe
+					probes[i] = probe
+				end
+				if newLinks and cells then
+					table.insert(relinked, { index = i, list = BounceTracing.borrow(current, probe, at, cells) })
+				end
+				if newLight then
+					light[i * 3 - 2], light[i * 3 - 1], light[i * 3] = BounceTracing.gather(current, probe, sky)
+				end
+			end)
+			results:Fire(worker, turn, seconds, { light = light, relinked = relinked })
+		end
+	)
 
 	results:Fire(worker, 0, 0, {})
 end

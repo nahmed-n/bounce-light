@@ -7,10 +7,14 @@
 local RayTracer = require(script.Parent.RayTracer)
 local SceneGeometry = require(script.Parent.SceneGeometry)
 
-export type World = {
+export type Solid = {
 	scene: RayTracer.Scene,
 	surfaceOf: buffer, -- input triangle -> index in surfaces (u16)
 	surfaces: { SceneGeometry.Surface },
+}
+
+export type World = Solid & {
+	moving: Solid?, -- doors and such, apart from the rest so that they can change
 }
 
 export type Sky = {
@@ -26,6 +30,9 @@ export type Probe = {
 	samples: buffer, -- per surface seen: point, normal, reflected colour, glow colour (f32)
 	sampleCount: number,
 	sky: buffer?, -- share of the sky each surface sees (f32); nil assumes nothing hides it
+	-- Only when something can move:
+	still: buffer?, -- per ray, what it hits when nothing is in the way: distance (f64), triangle (i32)
+	reach: buffer?, -- per ray, how far it gets (f32)
 }
 
 -- Where the usable probes are, for borrowing light between them
@@ -44,6 +51,7 @@ local RAYS_PER_PROBE: number = 128
 local MAX_DISTANCE: number = 700
 local SURFACE_GAP: number = 0.05
 local SAMPLE_BYTES: number = 48
+local STILL_BYTES: number = 12
 
 -- Evenly spread directions, the same for every probe so nothing flickers
 local function sphereDirection(index: number): (number, number, number)
@@ -68,26 +76,102 @@ local function around(nx: number, ny: number, nz: number, u: number, v: number):
 	return sx * p + tx * q + nx * out, sy * p + ty * q + ny * out, sz * p + tz * q + nz * out
 end
 
+-- Which way surface i of a probe looks for the sky: spread evenly, and the same every time
+local function skyDirection(i: number, nx: number, ny: number, nz: number): (number, number, number)
+	return around(nx, ny, nz, (i + 0.5) * 0.7548776662466927 % 1, (i + 0.5) * 0.5698402909980532 % 1)
+end
+
 local BounceTracing = { RAYS_PER_PROBE = RAYS_PER_PROBE }
 
+-- Whether anything is in the way of a ray
+local function isBlocked(
+	world: World,
+	x: number,
+	y: number,
+	z: number,
+	dx: number,
+	dy: number,
+	dz: number,
+	distance: number
+): boolean
+	local _, blocker: number = RayTracer.trace(world.scene, x, y, z, dx, dy, dz, distance, true)
+	local moving: Solid? = world.moving
+	if blocker < 0 and moving then
+		_, blocker = RayTracer.trace(moving.scene, x, y, z, dx, dy, dz, distance, true)
+	end
+	return blocker >= 0
+end
+
+-- Whether a ray passes through any of some boxes: low corner, high corner, low, ...
+local function crosses(
+	boxes: { Vector3 },
+	x: number,
+	y: number,
+	z: number,
+	dx: number,
+	dy: number,
+	dz: number,
+	distance: number
+): boolean
+	for i = 1, #boxes, 2 do
+		local low: Vector3, high: Vector3 = boxes[i], boxes[i + 1]
+		local ax: number, bx: number = (low.X - x) / dx, (high.X - x) / dx
+		local ay: number, by: number = (low.Y - y) / dy, (high.Y - y) / dy
+		local az: number, bz: number = (low.Z - z) / dz, (high.Z - z) / dz
+		local enter: number = math.max(math.min(ax, bx), math.min(ay, by), math.min(az, bz), 0)
+		local leave: number = math.min(math.max(ax, bx), math.max(ay, by), math.max(az, bz), distance)
+		if not (enter > leave) then -- this way round, so an odd case counts as a yes
+			return true
+		end
+	end
+	return false
+end
+
 -- Records what a probe can see; nil if it is stuck inside something. checkSky
--- also finds which of the surfaces it sees are under open sky.
-function BounceTracing.look(world: World, x: number, y: number, z: number, checkSky: boolean?): Probe?
+-- also finds which of the surfaces it sees are under open sky. Give it the old
+-- probe when only moving parts have changed.
+function BounceTracing.look(world: World, x: number, y: number, z: number, checkSky: boolean?, old: Probe?): Probe?
 	local scene: RayTracer.Scene = world.scene
 	local samples: buffer = buffer.create(RAYS_PER_PROBE * SAMPLE_BYTES)
 	local count: number = 0
 	local insideHits: number = 0
+	local stillInside: number = 0 -- the same, leaving out moving parts
+	local moving: Solid? = world.moving
+	local known: buffer? = if old then old.still else nil
+	local still: buffer? = known or (if moving then buffer.create(RAYS_PER_PROBE * STILL_BYTES) else nil)
+	local reach: buffer? = if moving then buffer.create(RAYS_PER_PROBE * 4) else nil
 	for ray = 0, RAYS_PER_PROBE - 1 do
 		local dx: number, dy: number, dz: number = sphereDirection(ray)
-		local distance: number, triangle: number = RayTracer.trace(scene, x, y, z, dx, dy, dz, MAX_DISTANCE, false)
+		local distance: number, triangle: number = 0, 0
+		if known then
+			distance, triangle = buffer.readf64(known, ray * STILL_BYTES), buffer.readi32(known, ray * STILL_BYTES + 8)
+		else
+			distance, triangle = RayTracer.trace(scene, x, y, z, dx, dy, dz, MAX_DISTANCE, false)
+		end
+		local hit: Solid = world
+		if moving and still and reach then
+			buffer.writef64(still, ray * STILL_BYTES, distance)
+			buffer.writei32(still, ray * STILL_BYTES + 8, triangle)
+			local nearer: number, movingTriangle: number =
+				RayTracer.trace(moving.scene, x, y, z, dx, dy, dz, math.min(distance, MAX_DISTANCE), false)
+			if movingTriangle >= 0 then
+				if triangle >= 0 then
+					local nx: number, ny: number, nz: number = RayTracer.normal(scene, triangle)
+					stillInside += if nx * dx + ny * dy + nz * dz > 0 then 1 else 0
+				end
+				distance, triangle, hit = nearer, movingTriangle, moving
+			end
+			buffer.writef32(reach, ray * 4, math.min(distance, MAX_DISTANCE))
+		end
 		if triangle >= 0 then
-			local nx: number, ny: number, nz: number = RayTracer.normal(scene, triangle)
+			local nx: number, ny: number, nz: number = RayTracer.normal(hit.scene, triangle)
 			if nx * dx + ny * dy + nz * dz > 0 then
 				insideHits += 1
+				stillInside += if hit == world then 1 else 0
 				nx, ny, nz = -nx, -ny, -nz
 			end
-			local source: number = RayTracer.sourceTriangle(scene, triangle)
-			local surface: SceneGeometry.Surface = world.surfaces[buffer.readu16(world.surfaceOf, source * 2)]
+			local source: number = RayTracer.sourceTriangle(hit.scene, triangle)
+			local surface: SceneGeometry.Surface = hit.surfaces[buffer.readu16(hit.surfaceOf, source * 2)]
 			local glow: number = if surface.glows then 1 else 0
 			local at: number = count * SAMPLE_BYTES
 			buffer.writef32(samples, at, x + dx * distance + nx * SURFACE_GAP)
@@ -105,44 +189,43 @@ function BounceTracing.look(world: World, x: number, y: number, z: number, check
 			count += 1
 		end
 	end
-	if insideHits > RAYS_PER_PROBE / 3 then
+	if stillInside > RAYS_PER_PROBE / 3 then
 		return nil
+	elseif insideHits > RAYS_PER_PROBE / 3 then
+		count = 0 -- something moved over it, so it stays dark until that moves away
 	end
 	if not checkSky then
-		return { samples = samples, sampleCount = count }
+		return { samples = samples, sampleCount = count, still = still, reach = reach }
 	end
 	-- One ray each is enough, because a probe averages up to 128 surfaces
 	local sky: buffer = buffer.create(RAYS_PER_PROBE * 4)
 	for i = 0, count - 1 do
 		local at: number = i * SAMPLE_BYTES
-		local dx: number, dy: number, dz: number = around(
+		local dx: number, dy: number, dz: number = skyDirection(
+			i,
 			buffer.readf32(samples, at + 12),
 			buffer.readf32(samples, at + 16),
-			buffer.readf32(samples, at + 20),
-			(i + 0.5) * 0.7548776662466927 % 1, -- spread evenly, and the same every time
-			(i + 0.5) * 0.5698402909980532 % 1
+			buffer.readf32(samples, at + 20)
 		)
-		local _, blocker: number = RayTracer.trace(
-			scene,
+		local isHidden: boolean = isBlocked(
+			world,
 			buffer.readf32(samples, at),
 			buffer.readf32(samples, at + 4),
 			buffer.readf32(samples, at + 8),
 			dx,
 			dy,
 			dz,
-			MAX_DISTANCE,
-			true
+			MAX_DISTANCE
 		)
-		buffer.writef32(sky, i * 4, if blocker < 0 then 1 else 0)
+		buffer.writef32(sky, i * 4, if isHidden then 0 else 1)
 	end
-	return { samples = samples, sampleCount = count, sky = sky }
+	return { samples = samples, sampleCount = count, sky = sky, still = still, reach = reach }
 end
 
 -- Whether nothing is between a surface and a probe
-local function canSee(scene: RayTracer.Scene, x: number, y: number, z: number, to: Vector3): boolean
+local function canSee(world: World, x: number, y: number, z: number, to: Vector3): boolean
 	-- The direction isn't shortened to 1 stud, so a distance of 1 is the whole way
-	local _, blocker: number = RayTracer.trace(scene, x, y, z, to.X - x, to.Y - y, to.Z - z, 1, true)
-	return blocker < 0
+	return not isBlocked(world, x, y, z, to.X - x, to.Y - y, to.Z - z, 1)
 end
 
 -- Of the probes on a cell's floors, the nearest in height that a surface can see.
@@ -161,7 +244,7 @@ local function nearestSeen(
 	for _, probe: number in probes do
 		local at: Vector3 = grid.places[probe]
 		local gap: number = math.abs(at.Y - y)
-		if gap < least and (at == place or canSee(world.scene, x, y, z, at)) then
+		if gap < least and (at == place or canSee(world, x, y, z, at)) then
 			nearest, least = probe, gap
 		end
 	end
@@ -216,6 +299,65 @@ function BounceTracing.borrow(world: World, probe: Probe, place: Vector3, grid: 
 	return shares
 end
 
+-- What a move means for a probe, given boxes around where the parts were and are:
+-- whether it sees different surfaces, whether it may borrow from different probes,
+-- and whether its own light may differ. Sky rays are traced again here.
+function BounceTracing.affected(
+	world: World,
+	probe: Probe,
+	place: Vector3,
+	grid: Grid?,
+	boxes: { Vector3 },
+	sky: Sky
+): (boolean, boolean, boolean)
+	local reach: buffer? = probe.reach
+	if not reach then
+		return true, true, true -- nothing could move until now
+	end
+	for ray = 0, RAYS_PER_PROBE - 1 do
+		local dx: number, dy: number, dz: number = sphereDirection(ray)
+		if crosses(boxes, place.X, place.Y, place.Z, dx, dy, dz, buffer.readf32(reach, ray * 4)) then
+			return true, true, true
+		end
+	end
+	local samples: buffer = probe.samples
+	local seen: buffer? = probe.sky
+	local toLight: Vector3 = sky.toLight
+	local newLinks: boolean, newLight: boolean = false, false
+	for i = 0, probe.sampleCount - 1 do
+		local at: number = i * SAMPLE_BYTES
+		local x: number, y: number, z: number =
+			buffer.readf32(samples, at), buffer.readf32(samples, at + 4), buffer.readf32(samples, at + 8)
+		local nx: number, ny: number, nz: number =
+			buffer.readf32(samples, at + 12), buffer.readf32(samples, at + 16), buffer.readf32(samples, at + 20)
+		if seen then
+			local dx: number, dy: number, dz: number = skyDirection(i, nx, ny, nz)
+			if crosses(boxes, x, y, z, dx, dy, dz, MAX_DISTANCE) then
+				local open: number = if isBlocked(world, x, y, z, dx, dy, dz, MAX_DISTANCE) then 0 else 1
+				newLight = newLight or open ~= buffer.readf32(seen, i * 4)
+				buffer.writef32(seen, i * 4, open)
+			end
+		end
+		if not newLight and sky.strength > 0 and nx * toLight.X + ny * toLight.Y + nz * toLight.Z > 0 then
+			newLight = crosses(boxes, x, y, z, toLight.X, toLight.Y, toLight.Z, MAX_DISTANCE)
+		end
+		if grid and not newLinks then
+			local cellX: number = math.floor((x - grid.x) / grid.pitchX - 0.5)
+			local cellZ: number = math.floor((z - grid.z) / grid.pitchZ - 0.5)
+			for corner = 0, 3 do
+				local cx: number, cz: number = cellX + corner % 2, cellZ + corner // 2
+				if cx >= 0 and cz >= 0 and cx < grid.countX and cz < grid.countZ then
+					for _, other: number in grid.probes[cx * grid.countZ + cz + 1] do
+						local to: Vector3 = grid.places[other]
+						newLinks = newLinks or crosses(boxes, x, y, z, to.X - x, to.Y - y, to.Z - z, 1)
+					end
+				end
+			end
+		end
+	end
+	return false, newLinks, newLight
+end
+
 -- Average light arriving at a probe
 function BounceTracing.gather(world: World, probe: Probe, sky: Sky): (number, number, number)
 	local samples: buffer = probe.samples
@@ -236,18 +378,17 @@ function BounceTracing.gather(world: World, probe: Probe, sky: Sky): (number, nu
 		local nz: number = buffer.readf32(samples, at + 20)
 		local facing: number = nx * lx + ny * ly + nz * lz
 		if facing > 0 and sky.strength > 0 then
-			local _, blocker: number = RayTracer.trace(
-				world.scene,
+			local isShaded: boolean = isBlocked(
+				world,
 				buffer.readf32(samples, at),
 				buffer.readf32(samples, at + 4),
 				buffer.readf32(samples, at + 8),
 				lx,
 				ly,
 				lz,
-				MAX_DISTANCE,
-				true
+				MAX_DISTANCE
 			)
-			if blocker >= 0 then
+			if isShaded then
 				facing = 0
 			end
 		else
