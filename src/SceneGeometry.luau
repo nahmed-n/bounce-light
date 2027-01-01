@@ -38,7 +38,7 @@ local IGNORE_TAG: string = "BounceLightIgnore"
 local MOVING_TAG: string = "BounceLightMoving"
 local MAX_SURFACES: number = 65535
 
-local SceneGeometry = { BAKE_NAME = BAKE_NAME }
+local SceneGeometry = { BAKE_NAME = BAKE_NAME, MOVING_TAG = MOVING_TAG }
 
 local function hasTag(item: Instance, map: Instance, tag: string): boolean
 	local at: Instance? = item
@@ -73,13 +73,13 @@ function SceneGeometry.parts(map: Instance, minSize: number): { BasePart }
 	return parts
 end
 
--- Visible parts tagged BounceLightMoving, or inside something that is. They needn't
--- be anchored, and are found again each time, so they can come and go.
-function SceneGeometry.movingParts(map: Instance): { BasePart }
+-- Parts tagged BounceLightMoving, or inside something that is, whether or not they
+-- can be seen
+function SceneGeometry.taggedParts(map: Instance): { BasePart }
 	local parts: { BasePart } = {}
 	local found: { [Instance]: boolean } = {}
 	local function add(item: Instance): ()
-		if item:IsA("BasePart") and not found[item] and isVisible(item) and not hasTag(item, map, IGNORE_TAG) then
+		if item:IsA("BasePart") and not found[item] then
 			found[item] = true
 			table.insert(parts, item)
 		end
@@ -90,6 +90,18 @@ function SceneGeometry.movingParts(map: Instance): { BasePart }
 			for _, item: Instance in tagged:GetDescendants() do
 				add(item)
 			end
+		end
+	end
+	return parts
+end
+
+-- The tagged parts that light can hit. They needn't be anchored, and are found again
+-- each time, so they can come and go.
+function SceneGeometry.movingParts(map: Instance, tagged: { BasePart }?): { BasePart }
+	local parts: { BasePart } = {}
+	for _, part: BasePart in tagged or SceneGeometry.taggedParts(map) do
+		if isVisible(part) and not hasTag(part, map, IGNORE_TAG) then
+			table.insert(parts, part)
 		end
 	end
 	return parts

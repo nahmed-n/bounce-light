@@ -6,6 +6,7 @@
 --   BounceLight.start({ Map = workspace.Map })
 --
 -- The map is read once, when it starts. Terrain and moving parts aren't traced.
+local CollectionService = game:GetService("CollectionService")
 local Lighting = game:GetService("Lighting")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -351,23 +352,42 @@ function BounceLight.start(options: Options?): Run
 	for i, part: BasePart in geometry.parts do
 		stillIndex[part] = i
 	end
+	-- Parts of the still map that have just been tagged. Noted at once, as by the next
+	-- check they may be gone.
+	local justTagged: { [BasePart]: boolean } = {}
+	local tagging: RBXScriptConnection = CollectionService:GetInstanceAddedSignal(SceneGeometry.MOVING_TAG)
+		:Connect(function(item: Instance): ()
+			local items: { Instance } = item:GetDescendants()
+			table.insert(items, item)
+			for _, part: any in items do
+				if stillIndex[part] then
+					justTagged[part] = true
+				end
+			end
+		end)
 	local warned: boolean = false
 
 	-- Looks at the moving parts again. Returns boxes around those that changed, as
 	-- they were and as they are, and the parts' new triangles; or nil if none did.
 	-- Also returns parts that were tagged too late to be left out of the still map.
 	local function readMoving(): ({ Vector3 }?, BounceTracing.Solid?, { BasePart })
-		local parts: { BasePart } = SceneGeometry.movingParts(map)
+		local tagged: { BasePart } = SceneGeometry.taggedParts(map)
+		local parts: { BasePart } = SceneGeometry.movingParts(map, tagged)
 		local boxes: { Vector3 } = {}
 		local now: { [BasePart]: Pose } = {}
 		local late: { BasePart } = {}
+		for _, part: BasePart in tagged do
+			if stillIndex[part] then
+				justTagged[part] = true
+			end
+		end
+		for part: BasePart in justTagged do
+			table.insert(late, part)
+			addBox(boxes, { frame = part.CFrame, size = part.Size, colour = part.Color, material = part.Material })
+		end
 		for _, part: BasePart in parts do
 			local pose: Pose = { frame = part.CFrame, size = part.Size, colour = part.Color, material = part.Material }
 			local before: Pose? = poses[part]
-			if stillIndex[part] then
-				table.insert(late, part)
-				addBox(boxes, pose)
-			end
 			if before and isSamePose(before, pose) then
 				now[part] = before
 			else
@@ -590,6 +610,7 @@ function BounceLight.start(options: Options?): Run
 			for i, part: BasePart in late do
 				lifted[i] = stillIndex[part]
 				stillIndex[part] = nil
+				justTagged[part] = nil
 			end
 			local turn: number = nextTurn(team)
 			for _, actor: Actor in team.actors do
@@ -661,6 +682,7 @@ function BounceLight.start(options: Options?): Run
 	local run = { Stats = stats } :: Run
 	function run.Stop(_self: Run): ()
 		team.running = false
+		tagging:Disconnect()
 		team.folder:Destroy()
 		for _, list: { PointLight | false } in lights do
 			for _, light: PointLight | false in list do
