@@ -116,7 +116,7 @@ Using Rojo? The project file is [`default.project.json`](default.project.json).
 |---|---|
 | A room or small arena | `{ Map = workspace.Map, Spacing = 14 }` |
 | Up to about 340 studs across | `{ Map = workspace.Map }` |
-| Bigger than that | Light only where players go, with `Low` and `High`, or raise `MaxLights` |
+| Bigger than that | `{ Map = workspace.Map, Spacing = 40, MaxLights = 5000 }`, which [lights near players first](docs/INTEGRATION.md#big-maps). Or light only where players go, with `Low` and `High` |
 | Millions of triangles | Raise `MinPartSize` to skip small details, and use fewer `Threads` to save memory |
 
 Each light reaches 1.5 times the spacing, up to 60 studs, and less in low rooms. They blend best when spacing is 24 or less, and BounceLight warns you if they're too far apart to blend at all.
@@ -136,6 +136,7 @@ Each light reaches 1.5 times the spacing, up to 60 studs, and less in low rooms.
 | `MinPartSize` | 1 | Parts smaller than this, in studs, are skipped |
 | `Interval` | 1.5 | Seconds between checks for a changed sky |
 | `Sky` | Read from `Lighting` | A function returning your own sun and sky |
+| `Focus` | The players | A function returning the points to light first, if there are more than 200 lights |
 
 `start` returns a run with `Stats` (triangles, lights, timings) and `:Stop()`, which removes everything.
 

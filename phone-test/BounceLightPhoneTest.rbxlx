@@ -17,9 +17,11 @@
 --   local BounceLight = require(game.ServerScriptService.BounceLight)
 --   BounceLight.start({ Map = workspace.Map })
 --
--- The map is read once, when it starts. Terrain and moving parts aren't traced.
+-- The map is read once, when it starts. Terrain isn't traced, and moving parts only
+-- if you tag them. On big maps, the lights nearest players go first.
 local CollectionService = game:GetService("CollectionService")
 local Lighting = game:GetService("Lighting")
+local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
@@ -42,14 +44,18 @@ export type Options = {
 	Interval: number?, -- seconds between checks for a changed sky
 	FullBounces: boolean?, -- false stops at the first bounce: less true, and brighter indoors
 	Sky: (() -> Sky)?, -- your own sun and sky; read from Lighting if left out
+	Focus: (() -> { Vector3 })?, -- where to light first; the players if left out
 }
 
 export type Stats = {
 	Triangles: number,
 	Lights: number,
+	Waiting: number, -- places still to be looked at; big maps finish after start() returns
 	Threads: number,
-	SetupSeconds: number,
-	UpdateSeconds: number, -- the last update, from start to finish
+	SetupSeconds: number, -- until start() returned, with the lights nearest players on
+	FinishSeconds: number, -- until every light was done; 0 while some are not
+	NearSeconds: number, -- the last update, until the lights nearest players had changed
+	UpdateSeconds: number, -- the last update, until every light had changed
 	TracingSeconds: number, -- the last update, added up over the threads
 	Updates: number,
 	MoveSeconds: number, -- the last time a moving part changed the light, from start to finish
@@ -98,6 +104,10 @@ local TRACING_SLICE: number = 0.008 -- seconds of tracing a frame, shared by the
 local LEAST_SLICE: number = 0.002 -- but at least this much for each
 local MOVE_CHECK: number = 0.1 -- seconds between checks for moving parts
 local SETUP_SLICE: number = 0.008 -- seconds of setup work before letting a frame through
+local BOUNCE_SLICE: number = 0.004 -- the same for adding up the bounces
+local NEAR_LIGHTS: number = 200 -- lights that go first, as they are nearest to players
+local MOST_BOXES: number = 32 -- around moving parts, before they are merged into one
+local LOOK_BATCH: number = 32 -- places each thread looks from before the lights are checked on again
 
 local SUNLIGHT: Color3 = Color3.fromRGB(255, 240, 214)
 local SUNSET: Color3 = Color3.fromRGB(255, 140, 84)
@@ -192,6 +202,7 @@ end
 -- and blue for each probe; links says how much of it comes back.
 local function bounceOn(first: { number }, links: { { number } }): { number }
 	local light: { number } = first
+	local started: number = os.clock()
 	for _ = 1, BOUNCES do
 		local after: { number } = table.clone(first)
 		for i, link: { number } in links do
@@ -205,6 +216,10 @@ local function bounceOn(first: { number }, links: { { number } }): { number }
 			after[i * 3 - 2] += red
 			after[i * 3 - 1] += green
 			after[i * 3] += blue
+			if i % 32 == 0 and os.clock() - started > BOUNCE_SLICE then
+				RunService.Heartbeat:Wait()
+				started = os.clock()
+			end
 		end
 		light = after
 	end
@@ -326,10 +341,37 @@ local function addBox(boxes: { Vector3 }, pose: Pose): ()
 	table.insert(boxes, pose.frame.Position + half)
 end
 
+-- Where players are, or will be
+local function playerPlaces(): () -> { Vector3 }
+	local spawns: { Vector3 }? = nil
+	return function(): { Vector3 }
+		local points: { Vector3 } = {}
+		for _, player: Player in Players:GetPlayers() do
+			if player.Character then
+				table.insert(points, player.Character:GetPivot().Position)
+			end
+		end
+		if #points > 0 then
+			return points
+		end
+		local found: { Vector3 } = spawns or {}
+		if not spawns then
+			for _, item: Instance in workspace:GetDescendants() do
+				if item:IsA("SpawnLocation") then
+					table.insert(found, item.Position)
+				end
+			end
+			spawns = found
+		end
+		return found
+	end
+end
+
 local BounceLight = {}
 
 -- Reads the map, places the lights and keeps them in step with the sky.
--- Yields while it sets up; use task.spawn if you don't want to wait.
+-- Yields until the lights nearest players are on; use task.spawn if you don't want
+-- to wait. On a big map the rest follow.
 function BounceLight.start(options: Options?): Run
 	assert(RunService:IsServer(), "BounceLight runs on the server")
 	local chosen: Options = options or {}
@@ -462,36 +504,166 @@ function BounceLight.start(options: Options?): Run
 		warn(string.format("[BounceLight] Lights are %.0f studs apart, too far to blend; light a smaller area or raise MaxLights", spacing))
 	end
 
-	-- Deal the probes out in turn, so busy and quiet areas are shared evenly
+	-- Deal the places out in turn, so busy and quiet areas are shared evenly
+	local threadCount: number = #team.actors
 	local shares: { { Vector3 } } = {}
-	local dealt: { { Place } } = {}
-	for i = 1, #team.actors do
+	for i = 1, threadCount do
 		shares[i] = {}
-		dealt[i] = {}
 	end
 	for i, place: Place in places do
-		local to: number = (i - 1) % #team.actors + 1
-		table.insert(shares[to], place.at)
-		table.insert(dealt[to], place)
+		table.insert(shares[(i - 1) % threadCount + 1], place.at)
 	end
 
 	local stats: Stats = {
 		Triangles = geometry.triangleCount,
 		Lights = 0,
-		Threads = #team.actors,
+		Waiting = #places,
+		Threads = threadCount,
 		SetupSeconds = 0,
+		FinishSeconds = 0,
+		NearSeconds = 0,
 		UpdateSeconds = 0,
 		TracingSeconds = 0,
 		Updates = 0,
 		MoveSeconds = 0,
 		Moves = 0,
 	}
-	local lights: { { PointLight | false } } = {} -- per thread, in its probe order
+	local readFocus: () -> { Vector3 } = chosen.Focus or playerPlaces()
 	local fullBounces: boolean = chosen.FullBounces ~= false
-	local links: { { number } }? = nil -- per light, counted through the threads in order
+	local sky: Sky = readSky()
+	local skyNumber: number = 1 -- goes up each time the sky changes
 
-	-- Asks every thread where its probes borrow light from
-	local function linkLights(): { { number } }?
+	-- All of these are by place. Most work is done a batch of places at a time.
+	local all: { number } = table.create(#places)
+	local lights: { [number]: PointLight } = {} -- none where a place is inside something
+	local direct: { number } = table.create(#places * 3, 0) -- red, green and blue that arrived straight from what it sees
+	local links: { { number } } = table.create(#places) -- where the rest comes from
+	local values: { number } = table.create(#places * 3, 0) -- the two together, as last shown
+	local looked: { boolean } = table.create(#places, false)
+	local linked: { boolean } = table.create(#places, false) -- with every other place known
+	local behind: { boolean } = table.create(#places, false) -- hasn't taken in the last move
+	local litFor: { number } = table.create(#places, 0) -- the sky it was last worked out for
+	for i = 1, #places do
+		all[i] = i
+		links[i] = {}
+	end
+
+	-- Sends each thread its part of a batch, and hands over the answers
+	local function ask(
+		message: string,
+		batch: { number },
+		use: (place: number, values: any, at: number) -> (),
+		...: any
+	): boolean
+		local turn: number = nextTurn(team)
+		local lists: { { number } } = {}
+		for i = 1, threadCount do
+			lists[i] = {}
+		end
+		for _, place: number in batch do
+			table.insert(lists[(place - 1) % threadCount + 1], (place - 1) // threadCount + 1)
+		end
+		for i, actor: Actor in team.actors do
+			actor:SendMessage(message, turn, lists[i], ...)
+		end
+		if not collect(team) then
+			return false
+		end
+		for i, list: { number } in lists do
+			for at, index: number in list do
+				use((index - 1) * threadCount + i, team.answers[i].values, at)
+			end
+			stats.TracingSeconds += if message == "Gather" then team.answers[i].seconds else 0
+		end
+		return true
+	end
+
+	-- The places in a list that are nearest to players, nearest first
+	local function nearest(list: { number }, most: number): { number }
+		if #list <= most then
+			return list
+		end
+		local points: { Vector3 } = readFocus()
+		if #points == 0 then
+			points = { (low + high) / 2 }
+		end
+		local far: { [number]: number } = {}
+		for _, place: number in list do
+			local at: Vector3 = places[place].at
+			local least: number = math.huge
+			for _, point: Vector3 in points do
+				least = math.min(least, (point - at).Magnitude)
+			end
+			far[place] = least
+		end
+		local sorted: { number } = table.clone(list)
+		table.sort(sorted, function(a: number, b: number): boolean
+			return if far[a] == far[b] then a < b else far[a] < far[b]
+		end)
+		return table.move(sorted, 1, most, 1, {})
+	end
+
+	local function pick(wanted: (place: number) -> boolean): { number }
+		local found: { number } = {}
+		for _, place: number in all do
+			if wanted(place) then
+				table.insert(found, place)
+			end
+		end
+		return found
+	end
+
+	-- Sets some of the lights from what is known so far. For a few of many, it works out
+	-- just theirs, from what the others showed last; setting them all puts that right.
+	local function show(batch: { number }): ()
+		if not fullBounces then
+			values = direct
+		elseif #batch == #places then
+			values = bounceOn(direct, links)
+		else
+			for _ = 1, BOUNCES do
+				for _, place: number in batch do
+					local red: number, green: number, blue: number =
+						direct[place * 3 - 2], direct[place * 3 - 1], direct[place * 3]
+					local link: { number } = links[place]
+					for at = 1, #link, 4 do
+						local from: number = link[at] * 3
+						red += values[from - 2] * link[at + 1]
+						green += values[from - 1] * link[at + 2]
+						blue += values[from] * link[at + 3]
+					end
+					values[place * 3 - 2], values[place * 3 - 1], values[place * 3] = red, green, blue
+				end
+			end
+		end
+		for _, place: number in batch do
+			local light: PointLight? = lights[place]
+			if light then
+				local red: number, green: number, blue: number =
+					values[place * 3 - 2], values[place * 3 - 1], values[place * 3]
+				local strongest: number = math.max(red, green, blue)
+				if strongest > 0 then
+					light.Color = Color3.new(red / strongest, green / strongest, blue / strongest)
+				end
+				light.Brightness = math.min(strongest * strength * places[place].gain, MAX_BRIGHTNESS)
+			end
+		end
+	end
+
+	-- Finds what some places can see, and makes their lights
+	local function look(batch: { number }): boolean
+		return ask("Look", batch, function(place: number, usable: any, at: number): ()
+			looked[place] = true
+			stats.Waiting -= 1
+			if usable[at] then
+				lights[place] = makeLight(places[place].at, places[place].range)
+				stats.Lights += 1
+			end
+		end, fullBounces)
+	end
+
+	-- Tells the threads which places can be borrowed from
+	local function sendGrid(): ()
 		local countX: number = math.max(math.floor((high.X - low.X) / spacing), 1) -- as in findPlaces
 		local countZ: number = math.max(math.floor((high.Z - low.Z) / spacing), 1)
 		local grid: BounceTracing.Grid = {
@@ -502,121 +674,151 @@ function BounceLight.start(options: Options?): Run
 			countX = countX,
 			countZ = countZ,
 			probes = table.create(countX * countZ),
-			places = {},
+			places = table.create(#places),
 		}
 		for cell = 1, countX * countZ do
 			grid.probes[cell] = {}
 		end
-		local count: number = 0
-		for i, list: { PointLight | false } in lights do
-			for k, light: PointLight | false in list do
-				if light then
-					count += 1
-					local place: Vector3 = shares[i][k]
-					local x: number = math.floor((place.X - grid.x) / grid.pitchX)
-					local z: number = math.floor((place.Z - grid.z) / grid.pitchZ)
-					table.insert(grid.probes[x * countZ + z + 1], count)
-					grid.places[count] = place
-				end
+		for i, place: Place in places do
+			grid.places[i] = place.at
+			if lights[i] then
+				local x: number = math.floor((place.at.X - grid.x) / grid.pitchX)
+				local z: number = math.floor((place.at.Z - grid.z) / grid.pitchZ)
+				table.insert(grid.probes[x * countZ + z + 1], i)
 			end
 		end
-		local turn: number = nextTurn(team)
 		for _, actor: Actor in team.actors do
-			actor:SendMessage("Borrow", turn, grid)
-		end
-		if not collect(team) then
-			return nil
-		end
-		local all: { { number } } = table.create(count)
-		for i, list: { PointLight | false } in lights do
-			for k, light: PointLight | false in list do
-				if light then
-					table.insert(all, team.answers[i].values[k])
-				end
-			end
-		end
-		return all
-	end
-
-	if collect(team) then
-		local turn: number = nextTurn(team)
-		for i, actor: Actor in team.actors do
-			actor:SendMessage("World", world)
-			actor:SendMessage("Look", turn, shares[i], fullBounces)
-			RunService.Heartbeat:Wait() -- each thread gets its own copy of the map, so one at a time
-		end
-		if collect(team) then
-			for i, share: { Vector3 } in shares do
-				lights[i] = {}
-				for k, usable: boolean in team.answers[i].values do
-					lights[i][k] = if usable then makeLight(share[k], dealt[i][k].range) else false
-					stats.Lights += if usable then 1 else 0
-				end
-			end
-			if fullBounces then
-				links = linkLights()
-			end
+			actor:SendMessage("Grid", grid)
 		end
 	end
 
-	-- Sets the lights, from the light each thread found at its probes
-	local function show(arrived: { { number } }): ()
-		local values: { number } = {} -- red, green and blue of every light in turn
-		for i, list: { PointLight | false } in lights do
-			for k, light: PointLight | false in list do
-				if light then
-					table.move(arrived[i], k * 3 - 2, k * 3, #values + 1, values)
-				end
-			end
-		end
-		if links then
-			values = bounceOn(values, links)
-		end
-		local at: number = 0
-		for i, list: { PointLight | false } in lights do
-			for k, light: PointLight | false in list do
-				if light then
-					local red: number, green: number, blue: number = values[at + 1], values[at + 2], values[at + 3]
-					at += 3
-					local strongest: number = math.max(red, green, blue)
-					if strongest > 0 then
-						light.Color = Color3.new(red / strongest, green / strongest, blue / strongest)
-					end
-					light.Brightness = math.min(strongest * strength * dealt[i][k].gain, MAX_BRIGHTNESS)
-				end
-			end
-		end
+	-- Finds where some places borrow light from
+	local function link(batch: { number }): boolean
+		return ask("Borrow", batch, function(place: number, lists: any, at: number): ()
+			links[place] = lists[at]
+			linked[place] = stats.Waiting == 0 -- until then, more may turn up to borrow from
+		end)
 	end
 
-	local function update(sky: Sky): boolean
-		local began: number = os.clock()
-		local turn: number = nextTurn(team)
-		for _, actor: Actor in team.actors do
-			actor:SendMessage("Gather", turn, sky)
+	-- Works out the light that arrives at some places
+	local function gather(batch: { number }): boolean
+		local number: number = skyNumber
+		return ask("Gather", batch, function(place: number, light: any, at: number): ()
+			table.move(light, at * 3 - 2, at * 3, place * 3 - 2, direct)
+			litFor[place] = number
+		end, sky)
+	end
+
+	local nearChanged: number? = nil -- when the sky changed, until the nearest lights have
+	local updating: { number: number, began: number }? = nil -- the update that is on its way to every light
+
+	-- Once every light is done for the sky an update began with, notes how long it took
+	local function checkUpdate(): ()
+		if not updating or stats.Waiting > 0 then
+			return
 		end
-		if not collect(team) then
-			return false
+		for _, place: number in all do
+			if litFor[place] < updating.number or (fullBounces and not linked[place]) then
+				return
+			end
 		end
-		local seconds: number = 0
-		local arrived: { { number } } = {}
-		for i, answer: Answer in team.answers do
-			seconds += answer.seconds
-			arrived[i] = answer.values
+		if updating.number == skyNumber and #places > NEAR_LIGHTS then
+			show(all) -- each was shown before the ones after it were known
 		end
-		show(arrived)
-		stats.UpdateSeconds = os.clock() - began
-		stats.TracingSeconds = seconds
+		if stats.FinishSeconds == 0 then
+			stats.FinishSeconds = os.clock() - started
+		end
+		if stats.Updates > 0 or #places <= NEAR_LIGHTS then -- or it's the rest of setting up
+			stats.UpdateSeconds = os.clock() - updating.began
+		end
 		stats.Updates += 1
-		return true
+		updating = if updating.number == skyNumber then nil else { number = skyNumber, began = os.clock() }
 	end
 
-	-- Follows moving parts, if any have changed
-	local function move(sky: Sky): boolean
-		local began: number = os.clock()
+	-- Does the most useful batch of work. Says whether there was any, and whether it
+	-- went well.
+	local function work(): (boolean, boolean)
+		local function isStale(place: number): boolean
+			return looked[place] and litFor[place] < skyNumber
+		end
+		local stale: { number } = pick(isStale)
+		local batch: { number } = stale
+		if #stale > NEAR_LIGHTS or (#stale > 0 and stats.Waiting > 0) then
+			batch = {}
+			for _, place: number in nearest(all, NEAR_LIGHTS) do
+				if isStale(place) then
+					table.insert(batch, place)
+				end
+			end
+		end
+		if #batch == 0 and stats.Waiting > 0 then
+			batch = nearest(pick(function(place: number): boolean
+				return not looked[place]
+			end), LOOK_BATCH * threadCount)
+			if not look(batch) then
+				return true, false
+			end
+			if stats.Waiting == 0 then
+				sendGrid()
+			end
+		elseif #batch == 0 and fullBounces then
+			local unlinked: { number } = nearest(pick(function(place: number): boolean
+				return not linked[place]
+			end), LOOK_BATCH * threadCount)
+			if #unlinked > 0 then
+				if not link(unlinked) then
+					return true, false
+				end
+				show(unlinked)
+				checkUpdate()
+				return true, true
+			end
+		end
+		if stats.Waiting == 0 and #batch < math.min(#stale, NEAR_LIGHTS) then
+			-- Fill up with those that have waited longest, so that far lights aren't
+			-- forgotten when players move fast
+			local taken: { [number]: boolean } = {}
+			for _, place: number in batch do
+				taken[place] = true
+			end
+			table.sort(stale, function(a: number, b: number): boolean
+				return if litFor[a] == litFor[b] then a < b else litFor[a] < litFor[b]
+			end)
+			for _, place: number in stale do
+				if #batch >= NEAR_LIGHTS then
+					break
+				elseif not taken[place] then
+					table.insert(batch, place)
+				end
+			end
+		end
+		if #batch == 0 then
+			checkUpdate() -- the sky may have changed again just before the last one finished
+			return false, true
+		end
+		if not gather(batch) then
+			return true, false
+		end
+		show(batch)
+		if nearChanged then
+			stats.NearSeconds = os.clock() - nearChanged
+			nearChanged = nil
+		end
+		checkUpdate()
+		return true, true
+	end
+
+	-- Parts that have moved, for the places that have yet to take it in
+	local movedBoxes: { Vector3 } = {}
+	local movedBegan: number? = nil
+
+	-- Looks for moving parts that have changed, and tells the threads
+	local function readMoves(): boolean
 		local boxes: { Vector3 }?, solid: BounceTracing.Solid?, late: { BasePart } = readMoving()
 		if not boxes then
 			return true
 		end
+		movedBegan = movedBegan or os.clock()
 		if #late > 0 then
 			local lifted: { number } = {}
 			for i, part: BasePart in late do
@@ -635,47 +837,109 @@ function BounceLight.start(options: Options?): Run
 			table.insert(boxes, was.low - Vector3.one * 0.1)
 			table.insert(boxes, was.high + Vector3.one * 0.1)
 		end
-		local turn: number = nextTurn(team)
 		for _, actor: Actor in team.actors do
-			actor:SendMessage("Move", turn, solid, boxes, sky)
+			actor:SendMessage("Solid", solid)
 		end
-		if not collect(team) then
-			return false
-		end
-		local arrived: { { number } } = {}
-		local first: number = 0 -- lights in the threads before this one
-		for i, list: { PointLight | false } in lights do
-			local values: any = team.answers[i].values
-			arrived[i] = values.light
-			local numbers: { number } = {} -- probe -> light
-			local count: number = 0
-			for k, light: PointLight | false in list do
-				count += if light then 1 else 0
-				numbers[k] = first + count
+		table.move(boxes, 1, #boxes, #movedBoxes + 1, movedBoxes)
+		if #movedBoxes > MOST_BOXES * 2 then -- far places are still catching up; one big box covers it
+			local least: Vector3, most: Vector3 = movedBoxes[1], movedBoxes[2]
+			for i = 3, #movedBoxes, 2 do
+				least, most = least:Min(movedBoxes[i]), most:Max(movedBoxes[i + 1])
 			end
-			if links then
-				for _, change: { index: number, list: { number } } in values.relinked do
-					links[numbers[change.index]] = change.list
-				end
-			end
-			first += count
+			movedBoxes = { least, most }
 		end
-		show(arrived)
-		stats.MoveSeconds = os.clock() - began
-		stats.Moves += 1
+		for _, place: number in all do
+			behind[place] = looked[place]
+		end
 		return true
 	end
 
-	local sky: Sky = readSky()
-	update(sky)
+	-- Redoes what a move affects, for one batch of places
+	local function follow(batch: { number }): boolean
+		local fine: boolean = ask("Move", batch, function(place: number, values: any, at: number): ()
+			table.move(values.light, at * 3 - 2, at * 3, place * 3 - 2, direct)
+			links[place] = values.links[at] or links[place]
+			behind[place] = false
+		end, movedBoxes, sky)
+		if fine then
+			show(batch)
+		end
+		return fine
+	end
+
+	-- Follows moving parts, if any have changed: first near players, then a few more
+	local function move(): boolean
+		if not readMoves() then
+			return false
+		end
+		if not movedBegan then
+			return true
+		end
+		local function isBehind(place: number): boolean
+			return behind[place]
+		end
+		local close: { number } = {}
+		for _, place: number in nearest(all, NEAR_LIGHTS) do
+			if behind[place] then
+				table.insert(close, place)
+			end
+		end
+		if #close > 0 and not follow(close) then
+			return false
+		end
+		local rest: { number } = nearest(pick(isBehind), NEAR_LIGHTS)
+		if #rest > 0 and not follow(rest) then
+			return false
+		end
+		if #rest > 0 and #pick(isBehind) > 0 then
+			return true
+		end
+		if #places > NEAR_LIGHTS and not updating then
+			show(all) -- each was shown before the ones after it were known
+		end
+		stats.MoveSeconds = os.clock() - movedBegan
+		stats.Moves += 1
+		movedBoxes, movedBegan = {}, nil
+		return true
+	end
+
+	-- The first lights: all of them, unless there are many
+	local ready: boolean = collect(team)
+	if ready then
+		for i, actor: Actor in team.actors do
+			actor:SendMessage("World", world, shares[i])
+			RunService.Heartbeat:Wait() -- each thread gets its own copy of the map, so one at a time
+		end
+		local first: { number } = nearest(all, NEAR_LIGHTS)
+		ready = look(first)
+		if ready and fullBounces then
+			sendGrid()
+			ready = link(first)
+		end
+		if ready then
+			updating = { number = skyNumber, began = os.clock() }
+			ready = gather(first)
+		end
+		if ready then
+			show(first)
+			checkUpdate()
+		end
+	end
 	stats.SetupSeconds = os.clock() - started
 
 	task.spawn(function(): ()
 		local interval: number = chosen.Interval or 1.5
-		local checked: number = os.clock()
-		while team.running do
-			task.wait(math.min(interval, MOVE_CHECK))
-			if not team.running or not move(sky) then
+		local checked: number, moved: number = os.clock(), 0
+		local busy: boolean = false
+		while team.running and ready do
+			if not busy and not movedBegan then
+				task.wait(math.min(interval, MOVE_CHECK))
+			end
+			if team.running and (movedBegan or os.clock() - moved >= MOVE_CHECK) then
+				moved = os.clock()
+				ready = move()
+			end
+			if not team.running or not ready then
 				return
 			end
 			if os.clock() - checked >= interval then
@@ -683,10 +947,18 @@ function BounceLight.start(options: Options?): Run
 				local now: Sky = readSky()
 				if not isSameSky(sky, now) then -- a still sky costs nothing
 					sky = now
-					if not update(now) then
-						return
+					skyNumber += 1
+					nearChanged = nearChanged or checked
+					if not updating then
+						stats.TracingSeconds = 0
+						updating = { number = skyNumber, began = checked }
 					end
 				end
+			end
+			if updating then
+				busy, ready = work()
+			else
+				busy = false
 			end
 		end
 	end)
@@ -696,11 +968,9 @@ function BounceLight.start(options: Options?): Run
 		team.running = false
 		tagging:Disconnect()
 		team.folder:Destroy()
-		for _, list: { PointLight | false } in lights do
-			for _, light: PointLight | false in list do
-				if light and light.Parent then
-					light.Parent:Destroy()
-				end
+		for _, light: PointLight in lights do
+			if light.Parent then
+				light.Parent:Destroy()
 			end
 		end
 		table.clear(lights)
@@ -2656,7 +2926,9 @@ function SceneGeometry.triangles(parts: { BasePart }, rest: () -> ()): Geometry
 		end
 		chosen[i] = mesh
 		triangleCount += mesh.faceCount
-		local reach: Vector3 = Vector3.one * part.Size.Magnitude / 2
+		local frame: CFrame, size: Vector3 = part.CFrame, part.Size
+		local reach: Vector3 = (frame.RightVector:Abs() * size.X + frame.UpVector:Abs() * size.Y + frame.LookVector:Abs() * size.Z)
+			/ 2
 		low = low:Min(part.Position - reach)
 		high = high:Max(part.Position + reach)
 	end
@@ -2732,51 +3004,59 @@ return function(actor: Actor, results: BindableEvent): ()
 	local budget: number = actor:GetAttribute("Budget") :: number
 	local world: BounceTracing.World? = nil
 	local places: { Vector3 } = {}
-	local probes: { BounceTracing.Probe | false } = {} -- false: stuck inside something
+	local probes: { [number]: BounceTracing.Probe | false } = {} -- false: stuck inside something; nil: not looked yet
 	local cells: BounceTracing.Grid? = nil
 	local light: { number } = {} -- at each probe: red, green, blue, red, ...
 
-	actor:BindToMessage("World", function(sent: BounceTracing.World): ()
+	actor:BindToMessage("World", function(sent: BounceTracing.World, positions: { Vector3 }): ()
 		world = sent
+		places = positions
+		light = table.create(#positions * 3, 0)
 	end)
 
-	-- Finds out what each probe can see. Values: whether it can be used.
-	actor:BindToMessageParallel("Look", function(turn: number, positions: { Vector3 }, checkSky: boolean): ()
+	actor:BindToMessage("Grid", function(sent: BounceTracing.Grid): ()
+		cells = sent
+	end)
+
+	-- The next three each take a list of probes to work on.
+	-- Finds out what each can see. Values: whether it can be used.
+	actor:BindToMessageParallel("Look", function(turn: number, list: { number }, checkSky: boolean): ()
 		local current: BounceTracing.World = assert(world, "no world yet")
-		places = positions
-		local usable: { boolean } = table.create(#positions, false)
-		local seconds: number = pace(budget, #positions, function(i: number): ()
-			local at: Vector3 = positions[i]
+		local usable: { boolean } = table.create(#list, false)
+		local seconds: number = pace(budget, #list, function(i: number): ()
+			local at: Vector3 = places[list[i]]
 			local probe: BounceTracing.Probe? = BounceTracing.look(current, at.X, at.Y, at.Z, checkSky)
-			probes[i] = probe or false
+			probes[list[i]] = probe or false
 			usable[i] = probe ~= nil
 		end)
 		results:Fire(worker, turn, seconds, usable)
 	end)
 
 	-- Works out where each probe borrows light from. Values: one list per probe.
-	actor:BindToMessageParallel("Borrow", function(turn: number, grid: BounceTracing.Grid): ()
+	actor:BindToMessageParallel("Borrow", function(turn: number, list: { number }): ()
 		local current: BounceTracing.World = assert(world, "no world yet")
-		cells = grid
-		local lists: { { number } } = table.create(#probes)
-		local seconds: number = pace(budget, #probes, function(i: number): ()
-			local probe: BounceTracing.Probe | false = probes[i]
-			lists[i] = if probe then BounceTracing.borrow(current, probe, places[i], grid) else {}
+		local grid: BounceTracing.Grid = assert(cells, "no grid yet")
+		local lists: { { number } } = table.create(#list)
+		local seconds: number = pace(budget, #list, function(i: number): ()
+			local probe: (BounceTracing.Probe | false)? = probes[list[i]]
+			lists[i] = if probe then BounceTracing.borrow(current, probe, places[list[i]], grid) else {}
 		end)
 		results:Fire(worker, turn, seconds, lists)
 	end)
 
 	-- Works out the light at each probe. Values: red, green, blue, red, green, ...
-	actor:BindToMessageParallel("Gather", function(turn: number, sky: BounceTracing.Sky): ()
+	actor:BindToMessageParallel("Gather", function(turn: number, list: { number }, sky: BounceTracing.Sky): ()
 		local current: BounceTracing.World = assert(world, "no world yet")
-		light = table.create(#probes * 3, 0)
-		local seconds: number = pace(budget, #probes, function(i: number): ()
-			local probe: BounceTracing.Probe | false = probes[i]
+		local values: { number } = table.create(#list * 3, 0)
+		local seconds: number = pace(budget, #list, function(i: number): ()
+			local index: number = list[i]
+			local probe: (BounceTracing.Probe | false)? = probes[index]
 			if probe then
-				light[i * 3 - 2], light[i * 3 - 1], light[i * 3] = BounceTracing.gather(current, probe, sky)
+				light[index * 3 - 2], light[index * 3 - 1], light[index * 3] = BounceTracing.gather(current, probe, sky)
+				table.move(light, index * 3 - 2, index * 3, i * 3 - 2, values)
 			end
 		end)
-		results:Fire(worker, turn, seconds, light)
+		results:Fire(worker, turn, seconds, values)
 	end)
 
 	-- Takes parts out of the still map, because they have been tagged as moving since
@@ -2803,34 +3083,40 @@ return function(actor: Actor, results: BindableEvent): ()
 		results:Fire(worker, turn, seconds, { low = low, high = high })
 	end)
 
-	-- Takes in moving parts that have changed, and redoes only what that affects.
-	-- Values: the light at every probe, and the probes that now borrow differently.
+	actor:BindToMessage("Solid", function(moving: BounceTracing.Solid): ()
+		assert(world, "no world yet").moving = moving
+	end)
+
+	-- Takes in moving parts that have changed, and redoes only what that affects, for a
+	-- list of probes. Values: the light at each, and where it borrows from if that changed.
 	actor:BindToMessageParallel(
 		"Move",
-		function(turn: number, moving: BounceTracing.Solid, boxes: { Vector3 }, sky: BounceTracing.Sky): ()
+		function(turn: number, list: { number }, boxes: { Vector3 }, sky: BounceTracing.Sky): ()
 			local current: BounceTracing.World = assert(world, "no world yet")
-			current.moving = moving
-			local relinked: { { index: number, list: { number } } } = {}
-			local seconds: number = pace(budget, #probes, function(i: number): ()
-				local probe: BounceTracing.Probe | false = probes[i]
+			local values: { number } = table.create(#list * 3, 0)
+			local links: { { number } | false } = table.create(#list, false)
+			local seconds: number = pace(budget, #list, function(i: number): ()
+				local index: number = list[i]
+				local probe: (BounceTracing.Probe | false)? = probes[index]
 				if not probe then
 					return
 				end
-				local at: Vector3 = places[i]
+				local at: Vector3 = places[index]
 				local newView: boolean, newLinks: boolean, newLight: boolean =
 					BounceTracing.affected(current, probe, at, cells, boxes, sky)
 				if newView then
 					probe = BounceTracing.look(current, at.X, at.Y, at.Z, probe.sky ~= nil, probe) or probe
-					probes[i] = probe
+					probes[index] = probe
 				end
 				if newLinks and cells then
-					table.insert(relinked, { index = i, list = BounceTracing.borrow(current, probe, at, cells) })
+					links[i] = BounceTracing.borrow(current, probe, at, cells)
 				end
 				if newLight then
-					light[i * 3 - 2], light[i * 3 - 1], light[i * 3] = BounceTracing.gather(current, probe, sky)
+					light[index * 3 - 2], light[index * 3 - 1], light[index * 3] = BounceTracing.gather(current, probe, sky)
 				end
+				table.move(light, index * 3 - 2, index * 3, i * 3 - 2, values)
 			end)
-			results:Fire(worker, turn, seconds, { light = light, relinked = relinked })
+			results:Fire(worker, turn, seconds, { light = values, links = links })
 		end
 	)
 

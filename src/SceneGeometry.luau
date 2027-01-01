@@ -231,7 +231,9 @@ function SceneGeometry.triangles(parts: { BasePart }, rest: () -> ()): Geometry
 		end
 		chosen[i] = mesh
 		triangleCount += mesh.faceCount
-		local reach: Vector3 = Vector3.one * part.Size.Magnitude / 2
+		local frame: CFrame, size: Vector3 = part.CFrame, part.Size
+		local reach: Vector3 = (frame.RightVector:Abs() * size.X + frame.UpVector:Abs() * size.Y + frame.LookVector:Abs() * size.Z)
+			/ 2
 		low = low:Min(part.Position - reach)
 		high = high:Max(part.Position + reach)
 	end
