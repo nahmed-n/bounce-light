@@ -38,8 +38,35 @@ return function(actor: Actor, results: BindableEvent): ()
 	local cells: BounceTracing.Grid? = nil
 	local light: { number } = {} -- at each probe: red, green, blue, red, ...
 
-	actor:BindToMessage("World", function(sent: BounceTracing.World, positions: { Vector3 }): ()
-		world = sent
+	-- The map arrives in pieces, as a big one would hold up a frame
+	local arriving: { [string]: buffer } = {}
+	actor:BindToMessage("Reserve", function(name: string, bytes: number): ()
+		arriving[name] = buffer.create(bytes)
+	end)
+
+	actor:BindToMessage("Piece", function(name: string, at: number, piece: buffer): ()
+		buffer.copy(arriving[name], at, piece)
+	end)
+
+	actor:BindToMessage("World", function(
+		triangleCount: number,
+		nodeCount: number,
+		moving: BounceTracing.Solid?,
+		positions: { Vector3 }
+	): ()
+		world = {
+			scene = {
+				nodes = arriving.nodes,
+				triangles = arriving.triangles,
+				order = arriving.order,
+				triangleCount = triangleCount,
+				nodeCount = nodeCount,
+			},
+			surfaceOf = arriving.surfaceOf,
+			surfaces = arriving.surfaces,
+			moving = moving,
+		}
+		table.clear(arriving)
 		places = positions
 		light = table.create(#positions * 3, 0)
 	end)

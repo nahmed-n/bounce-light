@@ -9,23 +9,23 @@ local CollectionService = game:GetService("CollectionService")
 local EncodingService = game:GetService("EncodingService")
 local ServerStorage = game:GetService("ServerStorage")
 
+local RayTracer = require(script.Parent.RayTracer)
+
 export type Mesh = {
 	vertices: buffer, -- xyz per vertex (u16), 0..65535 across the part's size
 	faces: buffer, -- three vertex numbers per triangle (u16)
 	faceCount: number,
 }
 
-export type Surface = {
-	red: number, -- how much light it reflects, linear 0..1
-	green: number,
-	blue: number,
-	glows: boolean,
-}
+-- Each surface is four f32: how much red, green and blue light it reflects (linear,
+-- 0..1), and 1 if it glows. Kept in a buffer because a big map has tens of thousands,
+-- and every thread gets a copy.
+local SURFACE_BYTES: number = 16
 
 export type Geometry = {
 	corners: buffer, -- three world-space points per triangle (f32)
-	surfaceOf: buffer, -- triangle -> index in surfaces (u16)
-	surfaces: { Surface },
+	surfaceOf: buffer, -- triangle -> its surface, counted from 1 (u16)
+	surfaces: buffer,
 	triangleCount: number,
 	boxedMeshes: number, -- MeshParts that had no baked shape
 	parts: { BasePart }, -- in the order of surfaces
@@ -37,8 +37,11 @@ local BAKE_NAME: string = "BounceLightBake"
 local IGNORE_TAG: string = "BounceLightIgnore"
 local MOVING_TAG: string = "BounceLightMoving"
 local MAX_SURFACES: number = 65535
+local STRETCH: number = 50 -- parts looked at between rests
 
-local SceneGeometry = { BAKE_NAME = BAKE_NAME, MOVING_TAG = MOVING_TAG }
+local SceneGeometry = { BAKE_NAME = BAKE_NAME, MOVING_TAG = MOVING_TAG, SURFACE_BYTES = SURFACE_BYTES }
+
+local function noRest(): () end
 
 local function hasTag(item: Instance, map: Instance, tag: string): boolean
 	local at: Instance? = item
@@ -56,19 +59,38 @@ local function isVisible(part: BasePart): boolean
 end
 
 -- Anchored, visible parts that aren't tagged BounceLightIgnore or BounceLightMoving
-function SceneGeometry.parts(map: Instance, minSize: number): { BasePart }
+function SceneGeometry.parts(map: Instance, minSize: number, mayRest: RayTracer.Rest?): { BasePart }
+	local rest: RayTracer.Rest = mayRest or noRest
+	local skipped: { [Instance]: boolean } = {}
+	for _, tag: string in { IGNORE_TAG, MOVING_TAG } do
+		for _, item: Instance in CollectionService:GetTagged(tag) do
+			skipped[item] = true
+		end
+	end
 	local parts: { BasePart } = {}
-	for _, item: Instance in map:GetDescendants() do
+	local visited: number = 0
+	local function visit(item: Instance): ()
+		visited += 1
+		if visited % STRETCH == 0 then
+			rest()
+		end
+		if skipped[item] then
+			return -- and everything inside it
+		end
 		if
 			item:IsA("BasePart")
 			and item.Anchored
 			and isVisible(item)
 			and math.max(item.Size.X, item.Size.Y, item.Size.Z) >= minSize
-			and not hasTag(item, map, IGNORE_TAG)
-			and not hasTag(item, map, MOVING_TAG)
 		then
 			table.insert(parts, item)
 		end
+		for _, child: Instance in item:GetChildren() do
+			visit(child)
+		end
+	end
+	for _, child: Instance in map:GetChildren() do
+		visit(child)
 	end
 	return parts
 end
@@ -127,7 +149,7 @@ local function makeBox(): Mesh
 	return { vertices = vertices, faces = faces, faceCount = #list // 3 }
 end
 
-local function loadBake(): { [string]: Mesh }
+local function loadBake(rest: RayTracer.Rest): { [string]: Mesh }
 	local meshes: { [string]: Mesh } = {}
 	local folder: Instance? = ServerStorage:FindFirstChild(BAKE_NAME)
 	if not folder then
@@ -163,6 +185,7 @@ local function loadBake(): { [string]: Mesh }
 		buffer.copy(faces, 0, data, at, faceCount * 6)
 		at += faceCount * 6
 		meshes[id] = { vertices = vertices, faces = faces, faceCount = faceCount }
+		rest()
 	end
 	return meshes
 end
@@ -201,16 +224,57 @@ end
 
 local baked: { [string]: Mesh }? = nil -- kept, as moving parts need it again and again
 
+-- The largest of some parts, in the same order. Sorting them all would take too long
+-- for one frame, so this narrows down the size to stop at.
+local function largest(parts: { BasePart }, most: number, rest: RayTracer.Rest): { BasePart }
+	local sizes: { number } = table.create(#parts)
+	local low: number, high: number = 0, 0
+	for i, part: BasePart in parts do
+		sizes[i] = part.Size.Magnitude
+		high = math.max(high, sizes[i])
+		if i % STRETCH == 0 then
+			rest()
+		end
+	end
+	local function countOver(limit: number): number
+		local count: number = 0
+		for _, size: number in sizes do
+			count += if size > limit then 1 else 0
+		end
+		rest()
+		return count
+	end
+	for _ = 1, 40 do -- at most this many are over high, and more than this over low
+		local middle: number = (low + high) / 2
+		if countOver(middle) > most then
+			low = middle
+		else
+			high = middle
+		end
+	end
+	local spare: number = most - countOver(high) -- for those of about the same size as the limit
+	local kept: { BasePart } = {}
+	for i, part: BasePart in parts do
+		if sizes[i] > high then
+			table.insert(kept, part)
+		elseif sizes[i] > low and spare > 0 then
+			spare -= 1
+			table.insert(kept, part)
+		end
+		if i % STRETCH == 0 then
+			rest()
+		end
+	end
+	return kept
+end
+
 -- The triangles of some parts. rest() is called often and may let a frame through.
-function SceneGeometry.triangles(parts: { BasePart }, rest: () -> ()): Geometry
+function SceneGeometry.triangles(parts: { BasePart }, rest: RayTracer.Rest): Geometry
 	if #parts > MAX_SURFACES then
 		warn(`[BounceLight] {#parts} parts found; only the largest {MAX_SURFACES} are traced`)
-		table.sort(parts, function(a: BasePart, b: BasePart): boolean
-			return a.Size.Magnitude > b.Size.Magnitude
-		end)
-		parts = table.move(parts, 1, MAX_SURFACES, 1, {})
+		parts = largest(parts, MAX_SURFACES, rest)
 	end
-	local meshes: { [string]: Mesh } = baked or loadBake()
+	local meshes: { [string]: Mesh } = baked or loadBake(rest)
 	baked = meshes
 	local box: Mesh = makeBox()
 
@@ -236,20 +300,23 @@ function SceneGeometry.triangles(parts: { BasePart }, rest: () -> ()): Geometry
 			/ 2
 		low = low:Min(part.Position - reach)
 		high = high:Max(part.Position + reach)
+		if i % STRETCH == 0 then
+			rest()
+		end
 	end
 
-	local corners: buffer = buffer.create(triangleCount * 36)
-	local surfaceOf: buffer = buffer.create(triangleCount * 2)
-	local surfaces: { Surface } = {}
+	local corners: buffer = RayTracer.reserve(triangleCount * 36, rest)
+	local surfaceOf: buffer = RayTracer.reserve(triangleCount * 2, rest)
+	local surfaces: buffer = RayTracer.reserve(#parts * SURFACE_BYTES, rest)
+	rest()
 	local start: number = 0
 	for i, part: BasePart in parts do
 		local colour: Color3 = part.Color
-		surfaces[i] = {
-			red = colour.R ^ 2.2,
-			green = colour.G ^ 2.2,
-			blue = colour.B ^ 2.2,
-			glows = part.Material == Enum.Material.Neon,
-		}
+		local at: number = (i - 1) * SURFACE_BYTES
+		buffer.writef32(surfaces, at, colour.R ^ 2.2)
+		buffer.writef32(surfaces, at + 4, colour.G ^ 2.2)
+		buffer.writef32(surfaces, at + 8, colour.B ^ 2.2)
+		buffer.writef32(surfaces, at + 12, if part.Material == Enum.Material.Neon then 1 else 0)
 		addPart(chosen[i], part.CFrame, part.Size, corners, surfaceOf, i, start)
 		start += chosen[i].faceCount
 		rest()
@@ -267,8 +334,8 @@ function SceneGeometry.triangles(parts: { BasePart }, rest: () -> ()): Geometry
 	}
 end
 
-function SceneGeometry.collect(map: Instance, minSize: number, rest: () -> ()): Geometry
-	return SceneGeometry.triangles(SceneGeometry.parts(map, minSize), rest)
+function SceneGeometry.collect(map: Instance, minSize: number, rest: RayTracer.Rest): Geometry
+	return SceneGeometry.triangles(SceneGeometry.parts(map, minSize, rest), rest)
 end
 
 return SceneGeometry

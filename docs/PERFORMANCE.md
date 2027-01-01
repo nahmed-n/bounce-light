@@ -61,6 +61,20 @@ Updates take the same time either way. Before that check was added, with and wit
 - An update is spread over several frames, and only happens when the sky changes. The server stayed at 60 FPS during updates.
 - Each thread keeps its own copy of the map: about 0.6 MB for 10,000 triangles and 13 MB for 220,000. The main script keeps one more.
 
+### Starting up on a huge map
+
+The slowest server frame from `start()` until every light was on, before and after setup was split into smaller steps, on 1 January 2027:
+
+| Map | Triangles | Before | After |
+|---|---|---|---|
+| 13,800 blocks | 165,600 | 45 ms | 20 ms |
+| 60,000 blocks | 720,000 | 209 to 236 ms | 26 to 36 ms |
+| 70,000 blocks, more than it can trace | 786,420 | 638 ms | 39 ms |
+| Made-up triangles | 878,448 | 45 to 49 ms | 24 to 43 ms |
+
+- Setup took about as long as before: 9 to 14 s on the three largest.
+- About half the runs on the three largest still had one frame of 35 to 43 ms. The profiler shows Roblox clearing up memory for about 20 ms in those, which scripts can't split up.
+
 ### A big map
 
 A 2,048 x 2,048 stud city of 13,813 blocks (165,756 triangles), with `Spacing = 40` and `MaxLights = 5000`, on 31 December 2026. Lights near players go first when there are more than 200. In the last two rows a car drove through it at up to 300 studs a second while the sun moved.

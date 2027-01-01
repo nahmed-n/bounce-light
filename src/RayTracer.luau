@@ -20,17 +20,43 @@ local JOB_BYTES: number = 12
 local JOBS: number = 128
 local PAUSE_BYTES: number = 60
 local STEP: number = 4000 -- triangles visited between rests
+local RESERVE_TIME: number = 0.27e-9 -- seconds to reserve each byte of memory
+local COPY_BYTES: number = 4000000 -- copied between rests
 
 local RayTracer = {}
 
+-- Called often during long jobs, and can let a frame through when it likes. It is
+-- told when the next step can't be split and takes a while: how many seconds.
+export type Rest = (next: number?) -> ()
+
+-- Memory for a big map. Reserving 60 MB takes most of a frame.
+function RayTracer.reserve(bytes: number, rest: Rest): buffer
+	rest(bytes * RESERVE_TIME)
+	return buffer.create(bytes)
+end
+
+-- The start of some memory, moved to a place of another size
+local function resize(from: buffer, used: number, bytes: number, rest: Rest): buffer
+	local to: buffer = RayTracer.reserve(bytes, rest)
+	for at = 0, used - 1, COPY_BYTES do
+		rest()
+		buffer.copy(to, at, from, at, math.min(COPY_BYTES, used - at))
+	end
+	rest()
+	return to
+end
+
 -- corners holds nine f32 per triangle: three world-space points. A big map takes
--- seconds, so rest() is called often; it can let a frame through when it likes.
-function RayTracer.build(corners: buffer, triangleCount: number, rest: () -> ()): Scene
+-- seconds.
+function RayTracer.build(corners: buffer, triangleCount: number, rest: Rest): Scene
 	local room: number = math.max(triangleCount, 1)
-	local order: buffer = buffer.create(room * 4)
-	local centres: buffer = buffer.create(room * 12)
-	local nodes: buffer = buffer.create(room * 2 * NODE_BYTES)
+	local order: buffer = RayTracer.reserve(room * 4, rest)
+	local centres: buffer = RayTracer.reserve(room * 12, rest)
+	-- There can be two nodes for each triangle, but there is rarely even one
+	local space: number = math.min(room + STEP * 2, room * 2)
+	local nodes: buffer = RayTracer.reserve(space * NODE_BYTES, rest)
 	local jobs: buffer = buffer.create(JOBS * JOB_BYTES)
+	rest()
 	for from = 0, triangleCount - 1, STEP do
 		Bvh.prepare(corners, centres, order, from, math.min(from + STEP, triangleCount))
 		rest()
@@ -38,20 +64,21 @@ function RayTracer.build(corners: buffer, triangleCount: number, rest: () -> ())
 	local pause: buffer = buffer.create(PAUSE_BYTES)
 	local waiting: number, nodeCount: number = Bvh.begin(jobs, pause, triangleCount)
 	while waiting > 0 do
+		if nodeCount + STEP * 2 > space and space < room * 2 then -- one step can't make more than this
+			space = math.min(space + room // 2 + STEP * 2, room * 2)
+			nodes = resize(nodes, nodeCount * NODE_BYTES, space * NODE_BYTES, rest)
+		end
 		waiting, nodeCount = Bvh.buildSome(corners, centres, order, nodes, jobs, pause, waiting, nodeCount, STEP)
 		rest()
 	end
-	local triangles: buffer = buffer.create(room * TRIANGLE_BYTES)
+	local triangles: buffer = RayTracer.reserve(room * TRIANGLE_BYTES, rest)
 	for from = 0, triangleCount - 1, STEP do
 		Bvh.pack(corners, order, triangles, from, math.min(from + STEP, triangleCount))
 		rest()
 	end
-	-- The tree rarely needs all its room, and every thread keeps a copy
-	local trimmed: buffer = buffer.create(nodeCount * NODE_BYTES)
-	buffer.copy(trimmed, 0, nodes, 0, nodeCount * NODE_BYTES)
-	rest()
 	return {
-		nodes = trimmed,
+		-- Without the space it didn't need, as every thread keeps a copy
+		nodes = resize(nodes, nodeCount * NODE_BYTES, nodeCount * NODE_BYTES, rest),
 		triangles = triangles,
 		order = order,
 		triangleCount = triangleCount,

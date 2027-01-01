@@ -91,7 +91,10 @@ local BOUNCES: number = 4 -- extra bounces with FullBounces; more add almost not
 local TRACING_SLICE: number = 0.008 -- seconds of tracing a frame, shared by the threads
 local LEAST_SLICE: number = 0.002 -- but at least this much for each
 local MOVE_CHECK: number = 0.1 -- seconds between checks for moving parts
+local THREAD_TIME: number = 0.006 -- seconds it takes to start a thread
 local SETUP_SLICE: number = 0.008 -- seconds of setup work before letting a frame through
+local PIECE_BYTES: number = 1000000 -- the map is sent to the threads in pieces of this size
+local FRAME_BYTES: number = 16000000 -- sent in a frame, added up over the threads
 local BOUNCE_SLICE: number = 0.004 -- the same for adding up the bounces
 local NEAR_LIGHTS: number = 200 -- lights that go first, as they are nearest to players
 local MOST_BOXES: number = 32 -- around moving parts, before they are merged into one
@@ -157,7 +160,7 @@ local function nextTurn(team: Team): number
 	return team.turn
 end
 
-local function startTeam(threads: number): Team
+local function startTeam(threads: number, rest: RayTracer.Rest): Team
 	local folder: Folder = Instance.new("Folder")
 	folder.Name = "Threads"
 	local team: Team = { folder = folder, actors = {}, answers = {}, turn = 0, running = true }
@@ -171,7 +174,10 @@ local function startTeam(threads: number): Team
 	end)
 	results.Parent = folder
 
+	folder.Parent = script
+
 	for i = 1, threads do
+		rest(THREAD_TIME)
 		local actor: Actor = Instance.new("Actor")
 		actor.Name = "Thread" .. i
 		actor:SetAttribute("Worker", i)
@@ -182,7 +188,7 @@ local function startTeam(threads: number): Team
 		actor.Parent = folder
 		team.actors[i] = actor
 	end
-	folder.Parent = script
+	rest()
 	return team
 end
 
@@ -266,7 +272,7 @@ local function findPlaces(
 	high: Vector3,
 	spacing: number,
 	height: number,
-	rest: () -> ()
+	rest: RayTracer.Rest
 ): { Place }
 	local places: { Place } = {}
 	local countX: number = math.max(math.floor((high.X - low.X) / spacing), 1)
@@ -368,8 +374,8 @@ function BounceLight.start(options: Options?): Run
 	local strength: number = chosen.Strength or 1
 
 	local sliceStart: number = os.clock()
-	local function rest(): ()
-		if os.clock() - sliceStart > SETUP_SLICE then
+	local function rest(next: number?): ()
+		if os.clock() - sliceStart + (next or 0) > SETUP_SLICE then
 			RunService.Heartbeat:Wait()
 			sliceStart = os.clock()
 		end
@@ -382,7 +388,7 @@ function BounceLight.start(options: Options?): Run
 		warn(`[BounceLight] {geometry.boxedMeshes} meshes are traced as boxes; run BakeMeshes to use their real shape`)
 	end
 	local threads: number = chosen.Threads or (if geometry.triangleCount < SMALL_MAP then 1 else 4)
-	local team: Team = startTeam(math.clamp(threads, 1, 16))
+	local team: Team = startTeam(math.clamp(threads, 1, 16), rest)
 	local world: BounceTracing.World = {
 		scene = RayTracer.build(geometry.corners, geometry.triangleCount, rest),
 		surfaceOf = geometry.surfaceOf,
@@ -393,6 +399,7 @@ function BounceLight.start(options: Options?): Run
 	local stillIndex: { [BasePart]: number } = {} -- parts in the still map -> their surface
 	for i, part: BasePart in geometry.parts do
 		stillIndex[part] = i
+		rest()
 	end
 	-- Parts of the still map that have just been tagged. Noted at once, as by the next
 	-- check they may be gone.
@@ -939,13 +946,50 @@ function BounceLight.start(options: Options?): Run
 		return true
 	end
 
+	-- Gives each thread its own copy of the map, a little every frame
+	local function sendWorld(): ()
+		local sent: number = 0
+		local function count(bytes: number): ()
+			sent += bytes
+			if sent >= FRAME_BYTES then
+				RunService.Heartbeat:Wait()
+				sent = 0
+			end
+		end
+		local scene: RayTracer.Scene = world.scene
+		for name: string, whole: buffer in
+			{
+				nodes = scene.nodes,
+				triangles = scene.triangles,
+				order = scene.order,
+				surfaceOf = world.surfaceOf,
+				surfaces = world.surfaces,
+			}
+		do
+			local bytes: number = buffer.len(whole)
+			for _, actor: Actor in team.actors do
+				actor:SendMessage("Reserve", name, bytes)
+				count(bytes)
+			end
+			for at = 0, bytes - 1, PIECE_BYTES do
+				local piece: buffer = buffer.create(math.min(PIECE_BYTES, bytes - at))
+				buffer.copy(piece, 0, whole, at, buffer.len(piece))
+				for _, actor: Actor in team.actors do
+					actor:SendMessage("Piece", name, at, piece)
+					count(buffer.len(piece))
+				end
+			end
+		end
+		for i, actor: Actor in team.actors do
+			actor:SendMessage("World", scene.triangleCount, scene.nodeCount, world.moving, shares[i])
+		end
+		RunService.Heartbeat:Wait()
+	end
+
 	-- The first lights: all of them, unless there are many
 	local ready: boolean = collect(team)
 	if ready then
-		for i, actor: Actor in team.actors do
-			actor:SendMessage("World", world, shares[i])
-			RunService.Heartbeat:Wait() -- each thread gets its own copy of the map, so one at a time
-		end
+		sendWorld()
 		local first: { number } = nearest(all, NEAR_LIGHTS)
 		ready = look(first)
 		if ready and fullBounces then
