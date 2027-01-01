@@ -1,0 +1,43 @@
+name: Rendering health
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  health:
+    name: BounceLight regression checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Test the compiler and reproduce the generated kernels
+        shell: bash
+        run: |
+          python3 engine/compiler/test_kernelc.py
+          python3 engine/compiler/kernelc.py engine/kernels/bvh.h | diff -u engine/generated/Bvh.luau -
+          python3 engine/compiler/kernelc.py engine/kernels/intersect.h | diff -u engine/generated/Intersect.luau -
+
+      - name: Install the pinned Luau CLI
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o luau.zip https://github.com/luau-lang/luau/releases/download/0.751/luau-ubuntu.zip
+          echo "5078ded062b0fbc9a9250974b4bcaa6cd10886c24ca4cefa75ef6ab6bd4af1e9  luau.zip" | sha256sum -c -
+          unzip -q luau.zip luau luau-compile
+          chmod +x luau luau-compile
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Check geometry, probe lighting and C++ to Luau parity
+        run: python3 engine/tests/check_health.py
+
+      - name: Test benchmark ordering and noise analysis
+        run: python3 bench/summarise.py --selftest
