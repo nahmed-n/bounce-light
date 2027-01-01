@@ -529,7 +529,7 @@ function BounceLight.start(options: Options?): Run
 	local values: { number } = table.create(#places * 3, 0) -- the two together, as last shown
 	local looked: { boolean } = table.create(#places, false)
 	local linked: { boolean } = table.create(#places, false) -- with every other place known
-	local behind: { boolean } = table.create(#places, false) -- hasn't taken in the last move
+	local behind: { number | false } = table.create(#places, false) -- the first move it has yet to take in
 	local litFor: { number } = table.create(#places, 0) -- the sky it was last worked out for
 	for i = 1, #places do
 		all[i] = i
@@ -723,6 +723,8 @@ function BounceLight.start(options: Options?): Run
 		updating = if updating.number == skyNumber then nil else { number = skyNumber, began = os.clock() }
 	end
 
+	local farIsOwed: boolean = false -- near lights went last, so a sky that never rests can't hold up the others
+
 	-- Does the most useful batch of work. Says whether there was any, and whether it
 	-- went well.
 	local function work(): (boolean, boolean)
@@ -733,11 +735,14 @@ function BounceLight.start(options: Options?): Run
 		local batch: { number } = stale
 		if #stale > NEAR_LIGHTS or (#stale > 0 and stats.Waiting > 0) then
 			batch = {}
-			for _, place: number in nearest(all, NEAR_LIGHTS) do
-				if isStale(place) then
-					table.insert(batch, place)
+			if not farIsOwed then
+				for _, place: number in nearest(all, NEAR_LIGHTS) do
+					if isStale(place) then
+						table.insert(batch, place)
+					end
 				end
 			end
+			farIsOwed = #batch > NEAR_LIGHTS / 2 or (#batch > 0 and stats.Waiting > 0)
 		end
 		if #batch == 0 and stats.Waiting > 0 then
 			batch = nearest(pick(function(place: number): boolean
@@ -796,9 +801,18 @@ function BounceLight.start(options: Options?): Run
 		return true, true
 	end
 
-	-- Parts that have moved, for the places that have yet to take it in
-	local movedBoxes: { Vector3 } = {}
-	local movedBegan: number? = nil
+	-- Moves are numbered, and kept until every place has taken them in
+	local moveNumber: number = 0
+	local moves: { { number: number, low: Vector3, high: Vector3 } } = {}
+	local following: { number: number, began: number }? = nil -- the move that is on its way to every light
+
+	local function oldestBehind(list: { number }): number
+		local oldest: number = math.huge
+		for _, place: number in list do
+			oldest = math.min(oldest, behind[place] or math.huge)
+		end
+		return oldest
+	end
 
 	-- Looks for moving parts that have changed, and tells the threads
 	local function readMoves(): boolean
@@ -806,7 +820,7 @@ function BounceLight.start(options: Options?): Run
 		if not boxes then
 			return true
 		end
-		movedBegan = movedBegan or os.clock()
+		local began: number = os.clock()
 		if #late > 0 then
 			local lifted: { number } = {}
 			for i, part: BasePart in late do
@@ -828,43 +842,65 @@ function BounceLight.start(options: Options?): Run
 		for _, actor: Actor in team.actors do
 			actor:SendMessage("Solid", solid)
 		end
-		table.move(boxes, 1, #boxes, #movedBoxes + 1, movedBoxes)
-		if #movedBoxes > MOST_BOXES * 2 then -- far places are still catching up; one big box covers it
-			local least: Vector3, most: Vector3 = movedBoxes[1], movedBoxes[2]
-			for i = 3, #movedBoxes, 2 do
-				least, most = least:Min(movedBoxes[i]), most:Max(movedBoxes[i + 1])
+		moveNumber += 1
+		following = following or { number = moveNumber, began = began }
+		for i = 1, #boxes, 2 do
+			table.insert(moves, { number = moveNumber, low = boxes[i], high = boxes[i + 1] })
+		end
+		if #moves > MOST_BOXES then -- far places are still catching up; one box will do for the older half
+			local merged = moves[1]
+			local kept: { { number: number, low: Vector3, high: Vector3 } } = { merged }
+			for i = 2, #moves do
+				local one = moves[i]
+				if i <= #moves / 2 then
+					merged.number = one.number
+					merged.low, merged.high = merged.low:Min(one.low), merged.high:Max(one.high)
+				else
+					table.insert(kept, one)
+				end
 			end
-			movedBoxes = { least, most }
+			moves = kept
 		end
 		for _, place: number in all do
-			behind[place] = looked[place]
+			if looked[place] and not behind[place] then
+				behind[place] = moveNumber -- those already behind keep their place in the queue
+			end
 		end
 		return true
 	end
 
 	-- Redoes what a move affects, for one batch of places
 	local function follow(batch: { number }): boolean
+		local boxes: { Vector3 } = {}
+		local oldest: number = oldestBehind(batch)
+		for _, one in moves do
+			if one.number >= oldest then
+				table.insert(boxes, one.low)
+				table.insert(boxes, one.high)
+			end
+		end
 		local fine: boolean = ask("Move", batch, function(place: number, values: any, at: number): ()
 			table.move(values.light, at * 3 - 2, at * 3, place * 3 - 2, direct)
 			links[place] = values.links[at] or links[place]
 			behind[place] = false
-		end, movedBoxes, sky)
+		end, boxes, sky)
 		if fine then
 			show(batch)
 		end
 		return fine
 	end
 
-	-- Follows moving parts, if any have changed: first near players, then a few more
+	-- Follows moving parts, if any have changed: first near players, then those that
+	-- have waited longest, so that something always on the move can't hold them up
 	local function move(): boolean
 		if not readMoves() then
 			return false
 		end
-		if not movedBegan then
+		if not following then
 			return true
 		end
 		local function isBehind(place: number): boolean
-			return behind[place]
+			return behind[place] ~= false
 		end
 		local close: { number } = {}
 		for _, place: number in nearest(all, NEAR_LIGHTS) do
@@ -875,19 +911,31 @@ function BounceLight.start(options: Options?): Run
 		if #close > 0 and not follow(close) then
 			return false
 		end
-		local rest: { number } = nearest(pick(isBehind), NEAR_LIGHTS)
+		local rest: { number } = pick(isBehind)
+		if #rest > NEAR_LIGHTS then
+			table.sort(rest, function(a: number, b: number): boolean
+				return if behind[a] == behind[b] then a < b else (behind[a] :: number) < (behind[b] :: number)
+			end)
+			rest = table.move(rest, 1, NEAR_LIGHTS, 1, {})
+		end
 		if #rest > 0 and not follow(rest) then
 			return false
 		end
-		if #rest > 0 and #pick(isBehind) > 0 then
-			return true
+		local oldest: number = oldestBehind(all)
+		if oldest <= following.number then
+			return true -- not every light has this one yet
 		end
-		if #places > NEAR_LIGHTS and not updating then
+		for i = #moves, 1, -1 do
+			if moves[i].number < oldest then
+				table.remove(moves, i)
+			end
+		end
+		if oldest == math.huge and #places > NEAR_LIGHTS and not updating then
 			show(all) -- each was shown before the ones after it were known
 		end
-		stats.MoveSeconds = os.clock() - movedBegan
+		stats.MoveSeconds = os.clock() - following.began
 		stats.Moves += 1
-		movedBoxes, movedBegan = {}, nil
+		following = if oldest == math.huge then nil else { number = moveNumber, began = os.clock() }
 		return true
 	end
 
@@ -920,10 +968,10 @@ function BounceLight.start(options: Options?): Run
 		local checked: number, moved: number = os.clock(), 0
 		local busy: boolean = false
 		while team.running and ready do
-			if not busy and not movedBegan then
+			if not busy and not following then
 				task.wait(math.min(interval, MOVE_CHECK))
 			end
-			if team.running and (movedBegan or os.clock() - moved >= MOVE_CHECK) then
+			if team.running and (following or os.clock() - moved >= MOVE_CHECK) then
 				moved = os.clock()
 				ready = move()
 			end
