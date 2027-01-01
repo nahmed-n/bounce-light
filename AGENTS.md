@@ -36,13 +36,24 @@ python3 engine/compiler/kernelc.py engine/kernels/bvh.h | diff -u engine/generat
 python3 engine/compiler/kernelc.py engine/kernels/intersect.h | diff -u engine/generated/Intersect.luau -
 python3 engine/tests/check_health.py
 python3 bench/summarise.py --selftest
+python3 engine/tests/check_downloads.py
 ```
 
 The CLI harness uses temporary copies, exposes two private helpers and supplies
 minimal Roblox services. It runs the generated kernels against the C++ checkers.
 Studio rendering, Actor scheduling, memory and phone timings need separate
 measurements. Follow [bench/README.md](bench/README.md) and use the source
-under review. Check the version of packaged downloads before benchmarking them.
+under review. Check the version of packaged downloads before benchmarking them:
+`check_downloads.py` compares their scripts with `src/`.
+
+## Before shipping
+
+A lead reviewer runs all of this before a large deliverable ships: a pull request
+that changes `src/` or `engine/`, rebuilt downloads, or a performance claim. In
+Claude Code that is the [release-health](.claude/agents/release-health.md)
+subagent, and [CLAUDE.md](CLAUDE.md) says when to run it. Other agent hosts can
+follow the same file. Ship only on its **SHIP** verdict, or when the maintainer
+has accepted what it lists as unverified.
 
 ## Report and follow up
 
