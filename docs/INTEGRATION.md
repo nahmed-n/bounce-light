@@ -19,6 +19,7 @@ flowchart LR
 | Uses Roblox's normal lighting | [Basic setup](#basic-setup) |
 | Has a day and night cycle | [Day and night](#day-and-night) |
 | Has its own sun or sky system | [Your own sky](#your-own-sky) |
+| Has a big map, such as a city | [Big maps](#big-maps) |
 | Loads different maps or rounds | [Maps that change](#maps-that-change) |
 | Has doors, shutters or walls that break | [Doors and other moving parts](#doors-and-other-moving-parts) |
 | Wants leaves, candles or ears to glow against the sun | [Light through thin objects](TRANSLUCENCY.md) |
@@ -135,6 +136,35 @@ BounceLight.start({ Map = workspace.Map, Sky = mySky })
 
 `strength`, `fillStrength` and `glow` have no units. Start from the values in the comments and adjust by eye.
 
+## Big maps
+
+The default limit of 200 lights suits maps up to about 340 studs across. On anything much bigger they end up too far apart to blend, so raise the limit:
+
+```lua
+local run = BounceLight.start({ Map = workspace.Map, Spacing = 40, MaxLights = 5000 })
+```
+
+With more than 200 lights, the 200 nearest players go first, both at the start and when the sun or a door moves. The rest follow in the background, so:
+
+- **`start` returns early**, once those first lights are on. `run.Stats.Waiting` says how many places are still to be looked at, and `run.Stats.Lights` grows until it reaches 0. `run.Stats.FinishSeconds` stays at 0 until every light is done.
+- **Far lights may lag behind the sun** for a few seconds. When the sky stops changing, every light ends up where it would have been anyway.
+- **Before anyone has joined**, it starts around your `SpawnLocation`s.
+
+To choose the places yourself, for a cutscene or a race that is about to start, pass a function:
+
+```lua
+BounceLight.start({
+	Map = workspace.Map,
+	Spacing = 40,
+	MaxLights = 5000,
+	Focus = function()
+		return { workspace.StartLine.Position }
+	end,
+})
+```
+
+In a 2,048-stud city with 2,480 lights, the first were on in under 5 seconds. [The timings](PERFORMANCE.md#a-big-map) are in the performance notes.
+
 ## Maps that change
 
 BounceLight reads the map once, when it starts. When you load a new map, stop the old run and start another:
@@ -248,7 +278,7 @@ For `trace`, use `anyHit = true` for shadows, which only need a yes or no. The d
 |---|---|---|
 | "found no anchored, visible parts to trace" | The map is empty, unanchored or not loaded yet | Check `Map`, anchor your scenery, and start after the map loads |
 | "meshes are traced as boxes" | They haven't been baked | Run `BakeMeshes` |
-| "Lights are ... studs apart, too far to blend" | The area is too big for the number of lights | Use `Low` and `High`, or raise `MaxLights` |
+| "Lights are ... studs apart, too far to blend" | The area is too big for the number of lights | Raise `MaxLights`, as in [Big maps](#big-maps), or use `Low` and `High` |
 | "stays a box" while baking | You don't own that mesh, or it's empty or too detailed | Use a mesh you own, or leave it as a box |
 | Lights don't change with the time of day | The clock only changes on players' devices | Change `Lighting.ClockTime` on the server |
 | No difference at all | You may be in open sun, or a `LocalScript` started it | Look at night near neon, and use a `Script` |

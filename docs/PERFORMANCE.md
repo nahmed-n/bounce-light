@@ -61,6 +61,23 @@ Updates take the same time either way. Before that check was added, with and wit
 - An update is spread over several frames, and only happens when the sky changes. The server stayed at 60 FPS during updates.
 - Each thread keeps its own copy of the map: about 0.6 MB for 10,000 triangles and 13 MB for 220,000. The main script keeps one more.
 
+### A big map
+
+A 2,048 x 2,048 stud city of 13,813 blocks (165,756 triangles), with `Spacing = 40` and `MaxLights = 5000`, on 31 December 2026. Lights near players go first when there are more than 200. In the last two rows a car drove through it at up to 300 studs a second while the sun moved.
+
+| | All at once (before) | Near players first |
+|---|---|---|
+| Lights | 2,360 | 2,480 |
+| Until lights near players are on | 27 s | 4.4 to 4.9 s |
+| Until every light is on | 27 s | 33 to 34 s |
+| Until lights near the car follow the sun | 4.3 to 4.9 s | 0.4 to 0.5 s |
+| Until every light follows the sun | 4.3 to 4.9 s | 7 to 8 s |
+
+- The "before" times for following the sun are from the first update, with the car standing still.
+- The sky is checked every 1.5 seconds (`Interval`), so add up to that much to both.
+- It was driven twice, and the times are the middle value of each drive. The slowest server frame was 20 ms on one and 71 ms on the other, and the player's device averaged 60 FPS. The lights added about 0.6 ms of graphics time.
+- There are more lights because the map's edges used to be measured too far out, which spread them over empty space. With the default `MaxLights` of 200, this city gets 185 lights instead of 89.
+
 ## Ray tracing speed
 
 ![Graph of time per ray by map size](chart-scale.svg)
