@@ -25,6 +25,7 @@ LUAU_TYPES = {"float": "number", "int": "number", "vec3": "vector", "bool": "boo
 # dialect.h name -> Luau
 CALLS = {
     "absf": "math.abs", "minf": "math.min", "maxf": "math.max", "squareRoot": "math.sqrt",
+    "roundDown": "math.floor",
     "dot": "vector.dot", "cross": "vector.cross", "min3": "vector.min", "max3": "vector.max",
 }
 FLATTEN = {"math.min", "math.max", "vector.min", "vector.max"}  # f(f(a, b), c) -> f(a, b, c)
@@ -861,7 +862,7 @@ class Reader:
     def call(self, node):
         inner = node["inner"]
         name = self.callee(inner[0])
-        if name not in CALLS and name != "divideDown" and name not in self.functions:
+        if name not in CALLS and name not in ("divideDown", "asFloat") and name not in self.functions:
             self.fail(node, f"'{name}' can't be called here; it must be in dialect.h or defined above "
                             "(functions can't call themselves)")
         args = []
@@ -871,6 +872,8 @@ class Reader:
             args.append(known[0] if isinstance(known, tuple) else self.expression(each))
         if name == "divideDown":
             return Binary("//", *args)
+        if name == "asFloat":  # Luau has one kind of number
+            return args[0]
         if name in CALLS:
             return Call(CALLS[name], args)
         return self.inline(self.functions[name], args) or Call(self.functions[name].name, args, kernel=True)

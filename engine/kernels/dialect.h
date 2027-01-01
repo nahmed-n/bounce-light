@@ -31,6 +31,8 @@ float absf(float a);
 float minf(float a, float b);
 float maxf(float a, float b);
 float squareRoot(float a);
+int roundDown(float a); // the whole number at or below a
+float asFloat(int a);
 int divideDown(int a, int b);
 float dot(vec3 a, vec3 b);
 vec3 cross(vec3 a, vec3 b);
@@ -51,6 +53,8 @@ inline float absf(float a) { return std::fabs(a); }
 inline float minf(float a, float b) { return a < b ? a : b; }
 inline float maxf(float a, float b) { return a > b ? a : b; }
 inline float squareRoot(float a) { return std::sqrt(a); }
+inline int roundDown(float a) { return static_cast<int>(std::floor(a)); }
+inline float asFloat(int a) { return static_cast<float>(a); }
 // Whole-number division that rounds down, which is what Luau's // does
 inline int divideDown(int a, int b) { return a / b - (a % b != 0 && (a < 0) != (b < 0)); }
 inline float dot(vec3 a, vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }

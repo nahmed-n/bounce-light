@@ -53,6 +53,11 @@ class Expressions(unittest.TestCase):
         self.check("(v + v * a).x", "(v + v * a).x", params="float a, vec3 v")
         self.check("dot(v, vec3{a, 0, 1})", "vector.dot(v, vector.create(a, 0, 1))", params="float a, vec3 v")
 
+    def test_changing_between_kinds(self):
+        self.check("asFloat(i) * a", "i * a", params="float a, int i")
+        self.check("a * asFloat(i + 1)", "a * (i + 1)", params="float a, int i")
+        self.check("a - asFloat(roundDown(a))", "a - math.floor(a)")
+
     def test_numbers(self):
         self.check("0.1f", "0.1")
         self.check("1e-9f", "1e-9")

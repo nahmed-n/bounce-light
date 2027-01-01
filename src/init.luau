@@ -1077,4 +1077,25 @@ function BounceLight.startTranslucency(): () -> ()
 	end
 end
 
+-- Draws soft reflections on flat parts tagged BounceLightMirror, on each player's
+-- device. Like the translucency, it doesn't need start(), but shows its bounced light
+-- if that is on. Call the function it returns to switch it off again.
+function BounceLight.startReflections(): () -> ()
+	assert(RunService:IsServer(), "BounceLight runs on the server")
+	local folder: Folder = Instance.new("Folder")
+	folder.Name = "BounceLightReflections"
+	for _, name: string in { "Reflect", "ReflectionTracer", "ReflectionWorker", "ReflectionClient" } do
+		local copy: any = script[name]:Clone()
+		if name == "ReflectionClient" then
+			copy.Enabled = true
+		end
+		copy.Parent = folder
+	end
+	folder.Parent = ReplicatedStorage -- runs for everyone here, including players who join later
+	return function(): ()
+		folder:SetAttribute("Stopped", true) -- destroyed scripts couldn't tidy up after themselves
+		task.delay(10, folder.Destroy, folder)
+	end
+end
+
 return BounceLight
