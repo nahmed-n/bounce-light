@@ -103,7 +103,10 @@ local BOUNCES: number = 4 -- extra bounces with FullBounces; more add almost not
 local TRACING_SLICE: number = 0.008 -- seconds of tracing a frame, shared by the threads
 local LEAST_SLICE: number = 0.002 -- but at least this much for each
 local MOVE_CHECK: number = 0.1 -- seconds between checks for moving parts
+local THREAD_TIME: number = 0.006 -- seconds it takes to start a thread
 local SETUP_SLICE: number = 0.008 -- seconds of setup work before letting a frame through
+local PIECE_BYTES: number = 1000000 -- the map is sent to the threads in pieces of this size
+local FRAME_BYTES: number = 16000000 -- sent in a frame, added up over the threads
 local BOUNCE_SLICE: number = 0.004 -- the same for adding up the bounces
 local NEAR_LIGHTS: number = 200 -- lights that go first, as they are nearest to players
 local MOST_BOXES: number = 32 -- around moving parts, before they are merged into one
@@ -169,7 +172,7 @@ local function nextTurn(team: Team): number
 	return team.turn
 end
 
-local function startTeam(threads: number): Team
+local function startTeam(threads: number, rest: RayTracer.Rest): Team
 	local folder: Folder = Instance.new("Folder")
 	folder.Name = "Threads"
 	local team: Team = { folder = folder, actors = {}, answers = {}, turn = 0, running = true }
@@ -183,7 +186,10 @@ local function startTeam(threads: number): Team
 	end)
 	results.Parent = folder
 
+	folder.Parent = script
+
 	for i = 1, threads do
+		rest(THREAD_TIME)
 		local actor: Actor = Instance.new("Actor")
 		actor.Name = "Thread" .. i
 		actor:SetAttribute("Worker", i)
@@ -194,7 +200,7 @@ local function startTeam(threads: number): Team
 		actor.Parent = folder
 		team.actors[i] = actor
 	end
-	folder.Parent = script
+	rest()
 	return team
 end
 
@@ -278,7 +284,7 @@ local function findPlaces(
 	high: Vector3,
 	spacing: number,
 	height: number,
-	rest: () -> ()
+	rest: RayTracer.Rest
 ): { Place }
 	local places: { Place } = {}
 	local countX: number = math.max(math.floor((high.X - low.X) / spacing), 1)
@@ -380,8 +386,8 @@ function BounceLight.start(options: Options?): Run
 	local strength: number = chosen.Strength or 1
 
 	local sliceStart: number = os.clock()
-	local function rest(): ()
-		if os.clock() - sliceStart > SETUP_SLICE then
+	local function rest(next: number?): ()
+		if os.clock() - sliceStart + (next or 0) > SETUP_SLICE then
 			RunService.Heartbeat:Wait()
 			sliceStart = os.clock()
 		end
@@ -394,7 +400,7 @@ function BounceLight.start(options: Options?): Run
 		warn(`[BounceLight] {geometry.boxedMeshes} meshes are traced as boxes; run BakeMeshes to use their real shape`)
 	end
 	local threads: number = chosen.Threads or (if geometry.triangleCount < SMALL_MAP then 1 else 4)
-	local team: Team = startTeam(math.clamp(threads, 1, 16))
+	local team: Team = startTeam(math.clamp(threads, 1, 16), rest)
 	local world: BounceTracing.World = {
 		scene = RayTracer.build(geometry.corners, geometry.triangleCount, rest),
 		surfaceOf = geometry.surfaceOf,
@@ -405,6 +411,7 @@ function BounceLight.start(options: Options?): Run
 	local stillIndex: { [BasePart]: number } = {} -- parts in the still map -> their surface
 	for i, part: BasePart in geometry.parts do
 		stillIndex[part] = i
+		rest()
 	end
 	-- Parts of the still map that have just been tagged. Noted at once, as by the next
 	-- check they may be gone.
@@ -951,13 +958,50 @@ function BounceLight.start(options: Options?): Run
 		return true
 	end
 
+	-- Gives each thread its own copy of the map, a little every frame
+	local function sendWorld(): ()
+		local sent: number = 0
+		local function count(bytes: number): ()
+			sent += bytes
+			if sent >= FRAME_BYTES then
+				RunService.Heartbeat:Wait()
+				sent = 0
+			end
+		end
+		local scene: RayTracer.Scene = world.scene
+		for name: string, whole: buffer in
+			{
+				nodes = scene.nodes,
+				triangles = scene.triangles,
+				order = scene.order,
+				surfaceOf = world.surfaceOf,
+				surfaces = world.surfaces,
+			}
+		do
+			local bytes: number = buffer.len(whole)
+			for _, actor: Actor in team.actors do
+				actor:SendMessage("Reserve", name, bytes)
+				count(bytes)
+			end
+			for at = 0, bytes - 1, PIECE_BYTES do
+				local piece: buffer = buffer.create(math.min(PIECE_BYTES, bytes - at))
+				buffer.copy(piece, 0, whole, at, buffer.len(piece))
+				for _, actor: Actor in team.actors do
+					actor:SendMessage("Piece", name, at, piece)
+					count(buffer.len(piece))
+				end
+			end
+		end
+		for i, actor: Actor in team.actors do
+			actor:SendMessage("World", scene.triangleCount, scene.nodeCount, world.moving, shares[i])
+		end
+		RunService.Heartbeat:Wait()
+	end
+
 	-- The first lights: all of them, unless there are many
 	local ready: boolean = collect(team)
 	if ready then
-		for i, actor: Actor in team.actors do
-			actor:SendMessage("World", world, shares[i])
-			RunService.Heartbeat:Wait() -- each thread gets its own copy of the map, so one at a time
-		end
+		sendWorld()
 		local first: { number } = nearest(all, NEAR_LIGHTS)
 		ready = look(first)
 		if ready and fullBounces then
@@ -1309,8 +1353,8 @@ local SceneGeometry = require(script.Parent.SceneGeometry)
 
 export type Solid = {
 	scene: RayTracer.Scene,
-	surfaceOf: buffer, -- input triangle -> index in surfaces (u16)
-	surfaces: { SceneGeometry.Surface },
+	surfaceOf: buffer, -- input triangle -> its surface, counted from 1 (u16)
+	surfaces: buffer, -- see SceneGeometry
 }
 
 export type World = Solid & {
@@ -1472,8 +1516,11 @@ function BounceTracing.look(world: World, x: number, y: number, z: number, check
 				nx, ny, nz = -nx, -ny, -nz
 			end
 			local source: number = RayTracer.sourceTriangle(hit.scene, triangle)
-			local surface: SceneGeometry.Surface = hit.surfaces[buffer.readu16(hit.surfaceOf, source * 2)]
-			local glow: number = if surface.glows then 1 else 0
+			local surface: number = (buffer.readu16(hit.surfaceOf, source * 2) - 1) * SceneGeometry.SURFACE_BYTES
+			local red: number = buffer.readf32(hit.surfaces, surface)
+			local green: number = buffer.readf32(hit.surfaces, surface + 4)
+			local blue: number = buffer.readf32(hit.surfaces, surface + 8)
+			local glow: number = buffer.readf32(hit.surfaces, surface + 12)
 			local at: number = count * SAMPLE_BYTES
 			buffer.writef32(samples, at, x + dx * distance + nx * SURFACE_GAP)
 			buffer.writef32(samples, at + 4, y + dy * distance + ny * SURFACE_GAP)
@@ -1481,12 +1528,12 @@ function BounceTracing.look(world: World, x: number, y: number, z: number, check
 			buffer.writef32(samples, at + 12, nx)
 			buffer.writef32(samples, at + 16, ny)
 			buffer.writef32(samples, at + 20, nz)
-			buffer.writef32(samples, at + 24, surface.red)
-			buffer.writef32(samples, at + 28, surface.green)
-			buffer.writef32(samples, at + 32, surface.blue)
-			buffer.writef32(samples, at + 36, surface.red * glow)
-			buffer.writef32(samples, at + 40, surface.green * glow)
-			buffer.writef32(samples, at + 44, surface.blue * glow)
+			buffer.writef32(samples, at + 24, red)
+			buffer.writef32(samples, at + 28, green)
+			buffer.writef32(samples, at + 32, blue)
+			buffer.writef32(samples, at + 36, red * glow)
+			buffer.writef32(samples, at + 40, green * glow)
+			buffer.writef32(samples, at + 44, blue * glow)
 			count += 1
 		end
 	end
@@ -2611,17 +2658,43 @@ local JOB_BYTES: number = 12
 local JOBS: number = 128
 local PAUSE_BYTES: number = 60
 local STEP: number = 4000 -- triangles visited between rests
+local RESERVE_TIME: number = 0.27e-9 -- seconds to reserve each byte of memory
+local COPY_BYTES: number = 4000000 -- copied between rests
 
 local RayTracer = {}
 
+-- Called often during long jobs, and can let a frame through when it likes. It is
+-- told when the next step can't be split and takes a while: how many seconds.
+export type Rest = (next: number?) -> ()
+
+-- Memory for a big map. Reserving 60 MB takes most of a frame.
+function RayTracer.reserve(bytes: number, rest: Rest): buffer
+	rest(bytes * RESERVE_TIME)
+	return buffer.create(bytes)
+end
+
+-- The start of some memory, moved to a place of another size
+local function resize(from: buffer, used: number, bytes: number, rest: Rest): buffer
+	local to: buffer = RayTracer.reserve(bytes, rest)
+	for at = 0, used - 1, COPY_BYTES do
+		rest()
+		buffer.copy(to, at, from, at, math.min(COPY_BYTES, used - at))
+	end
+	rest()
+	return to
+end
+
 -- corners holds nine f32 per triangle: three world-space points. A big map takes
--- seconds, so rest() is called often; it can let a frame through when it likes.
-function RayTracer.build(corners: buffer, triangleCount: number, rest: () -> ()): Scene
+-- seconds.
+function RayTracer.build(corners: buffer, triangleCount: number, rest: Rest): Scene
 	local room: number = math.max(triangleCount, 1)
-	local order: buffer = buffer.create(room * 4)
-	local centres: buffer = buffer.create(room * 12)
-	local nodes: buffer = buffer.create(room * 2 * NODE_BYTES)
+	local order: buffer = RayTracer.reserve(room * 4, rest)
+	local centres: buffer = RayTracer.reserve(room * 12, rest)
+	-- There can be two nodes for each triangle, but there is rarely even one
+	local space: number = math.min(room + STEP * 2, room * 2)
+	local nodes: buffer = RayTracer.reserve(space * NODE_BYTES, rest)
 	local jobs: buffer = buffer.create(JOBS * JOB_BYTES)
+	rest()
 	for from = 0, triangleCount - 1, STEP do
 		Bvh.prepare(corners, centres, order, from, math.min(from + STEP, triangleCount))
 		rest()
@@ -2629,20 +2702,21 @@ function RayTracer.build(corners: buffer, triangleCount: number, rest: () -> ())
 	local pause: buffer = buffer.create(PAUSE_BYTES)
 	local waiting: number, nodeCount: number = Bvh.begin(jobs, pause, triangleCount)
 	while waiting > 0 do
+		if nodeCount + STEP * 2 > space and space < room * 2 then -- one step can't make more than this
+			space = math.min(space + room // 2 + STEP * 2, room * 2)
+			nodes = resize(nodes, nodeCount * NODE_BYTES, space * NODE_BYTES, rest)
+		end
 		waiting, nodeCount = Bvh.buildSome(corners, centres, order, nodes, jobs, pause, waiting, nodeCount, STEP)
 		rest()
 	end
-	local triangles: buffer = buffer.create(room * TRIANGLE_BYTES)
+	local triangles: buffer = RayTracer.reserve(room * TRIANGLE_BYTES, rest)
 	for from = 0, triangleCount - 1, STEP do
 		Bvh.pack(corners, order, triangles, from, math.min(from + STEP, triangleCount))
 		rest()
 	end
-	-- The tree rarely needs all its room, and every thread keeps a copy
-	local trimmed: buffer = buffer.create(nodeCount * NODE_BYTES)
-	buffer.copy(trimmed, 0, nodes, 0, nodeCount * NODE_BYTES)
-	rest()
 	return {
-		nodes = trimmed,
+		-- Without the space it didn't need, as every thread keeps a copy
+		nodes = resize(nodes, nodeCount * NODE_BYTES, nodeCount * NODE_BYTES, rest),
 		triangles = triangles,
 		order = order,
 		triangleCount = triangleCount,
@@ -2752,23 +2826,23 @@ local CollectionService = game:GetService("CollectionService")
 local EncodingService = game:GetService("EncodingService")
 local ServerStorage = game:GetService("ServerStorage")
 
+local RayTracer = require(script.Parent.RayTracer)
+
 export type Mesh = {
 	vertices: buffer, -- xyz per vertex (u16), 0..65535 across the part's size
 	faces: buffer, -- three vertex numbers per triangle (u16)
 	faceCount: number,
 }
 
-export type Surface = {
-	red: number, -- how much light it reflects, linear 0..1
-	green: number,
-	blue: number,
-	glows: boolean,
-}
+-- Each surface is four f32: how much red, green and blue light it reflects (linear,
+-- 0..1), and 1 if it glows. Kept in a buffer because a big map has tens of thousands,
+-- and every thread gets a copy.
+local SURFACE_BYTES: number = 16
 
 export type Geometry = {
 	corners: buffer, -- three world-space points per triangle (f32)
-	surfaceOf: buffer, -- triangle -> index in surfaces (u16)
-	surfaces: { Surface },
+	surfaceOf: buffer, -- triangle -> its surface, counted from 1 (u16)
+	surfaces: buffer,
 	triangleCount: number,
 	boxedMeshes: number, -- MeshParts that had no baked shape
 	parts: { BasePart }, -- in the order of surfaces
@@ -2780,8 +2854,11 @@ local BAKE_NAME: string = "BounceLightBake"
 local IGNORE_TAG: string = "BounceLightIgnore"
 local MOVING_TAG: string = "BounceLightMoving"
 local MAX_SURFACES: number = 65535
+local STRETCH: number = 50 -- parts looked at between rests
 
-local SceneGeometry = { BAKE_NAME = BAKE_NAME, MOVING_TAG = MOVING_TAG }
+local SceneGeometry = { BAKE_NAME = BAKE_NAME, MOVING_TAG = MOVING_TAG, SURFACE_BYTES = SURFACE_BYTES }
+
+local function noRest(): () end
 
 local function hasTag(item: Instance, map: Instance, tag: string): boolean
 	local at: Instance? = item
@@ -2799,19 +2876,38 @@ local function isVisible(part: BasePart): boolean
 end
 
 -- Anchored, visible parts that aren't tagged BounceLightIgnore or BounceLightMoving
-function SceneGeometry.parts(map: Instance, minSize: number): { BasePart }
+function SceneGeometry.parts(map: Instance, minSize: number, mayRest: RayTracer.Rest?): { BasePart }
+	local rest: RayTracer.Rest = mayRest or noRest
+	local skipped: { [Instance]: boolean } = {}
+	for _, tag: string in { IGNORE_TAG, MOVING_TAG } do
+		for _, item: Instance in CollectionService:GetTagged(tag) do
+			skipped[item] = true
+		end
+	end
 	local parts: { BasePart } = {}
-	for _, item: Instance in map:GetDescendants() do
+	local visited: number = 0
+	local function visit(item: Instance): ()
+		visited += 1
+		if visited % STRETCH == 0 then
+			rest()
+		end
+		if skipped[item] then
+			return -- and everything inside it
+		end
 		if
 			item:IsA("BasePart")
 			and item.Anchored
 			and isVisible(item)
 			and math.max(item.Size.X, item.Size.Y, item.Size.Z) >= minSize
-			and not hasTag(item, map, IGNORE_TAG)
-			and not hasTag(item, map, MOVING_TAG)
 		then
 			table.insert(parts, item)
 		end
+		for _, child: Instance in item:GetChildren() do
+			visit(child)
+		end
+	end
+	for _, child: Instance in map:GetChildren() do
+		visit(child)
 	end
 	return parts
 end
@@ -2870,7 +2966,7 @@ local function makeBox(): Mesh
 	return { vertices = vertices, faces = faces, faceCount = #list // 3 }
 end
 
-local function loadBake(): { [string]: Mesh }
+local function loadBake(rest: RayTracer.Rest): { [string]: Mesh }
 	local meshes: { [string]: Mesh } = {}
 	local folder: Instance? = ServerStorage:FindFirstChild(BAKE_NAME)
 	if not folder then
@@ -2906,6 +3002,7 @@ local function loadBake(): { [string]: Mesh }
 		buffer.copy(faces, 0, data, at, faceCount * 6)
 		at += faceCount * 6
 		meshes[id] = { vertices = vertices, faces = faces, faceCount = faceCount }
+		rest()
 	end
 	return meshes
 end
@@ -2944,16 +3041,57 @@ end
 
 local baked: { [string]: Mesh }? = nil -- kept, as moving parts need it again and again
 
+-- The largest of some parts, in the same order. Sorting them all would take too long
+-- for one frame, so this narrows down the size to stop at.
+local function largest(parts: { BasePart }, most: number, rest: RayTracer.Rest): { BasePart }
+	local sizes: { number } = table.create(#parts)
+	local low: number, high: number = 0, 0
+	for i, part: BasePart in parts do
+		sizes[i] = part.Size.Magnitude
+		high = math.max(high, sizes[i])
+		if i % STRETCH == 0 then
+			rest()
+		end
+	end
+	local function countOver(limit: number): number
+		local count: number = 0
+		for _, size: number in sizes do
+			count += if size > limit then 1 else 0
+		end
+		rest()
+		return count
+	end
+	for _ = 1, 40 do -- at most this many are over high, and more than this over low
+		local middle: number = (low + high) / 2
+		if countOver(middle) > most then
+			low = middle
+		else
+			high = middle
+		end
+	end
+	local spare: number = most - countOver(high) -- for those of about the same size as the limit
+	local kept: { BasePart } = {}
+	for i, part: BasePart in parts do
+		if sizes[i] > high then
+			table.insert(kept, part)
+		elseif sizes[i] > low and spare > 0 then
+			spare -= 1
+			table.insert(kept, part)
+		end
+		if i % STRETCH == 0 then
+			rest()
+		end
+	end
+	return kept
+end
+
 -- The triangles of some parts. rest() is called often and may let a frame through.
-function SceneGeometry.triangles(parts: { BasePart }, rest: () -> ()): Geometry
+function SceneGeometry.triangles(parts: { BasePart }, rest: RayTracer.Rest): Geometry
 	if #parts > MAX_SURFACES then
 		warn(`[BounceLight] {#parts} parts found; only the largest {MAX_SURFACES} are traced`)
-		table.sort(parts, function(a: BasePart, b: BasePart): boolean
-			return a.Size.Magnitude > b.Size.Magnitude
-		end)
-		parts = table.move(parts, 1, MAX_SURFACES, 1, {})
+		parts = largest(parts, MAX_SURFACES, rest)
 	end
-	local meshes: { [string]: Mesh } = baked or loadBake()
+	local meshes: { [string]: Mesh } = baked or loadBake(rest)
 	baked = meshes
 	local box: Mesh = makeBox()
 
@@ -2979,20 +3117,23 @@ function SceneGeometry.triangles(parts: { BasePart }, rest: () -> ()): Geometry
 			/ 2
 		low = low:Min(part.Position - reach)
 		high = high:Max(part.Position + reach)
+		if i % STRETCH == 0 then
+			rest()
+		end
 	end
 
-	local corners: buffer = buffer.create(triangleCount * 36)
-	local surfaceOf: buffer = buffer.create(triangleCount * 2)
-	local surfaces: { Surface } = {}
+	local corners: buffer = RayTracer.reserve(triangleCount * 36, rest)
+	local surfaceOf: buffer = RayTracer.reserve(triangleCount * 2, rest)
+	local surfaces: buffer = RayTracer.reserve(#parts * SURFACE_BYTES, rest)
+	rest()
 	local start: number = 0
 	for i, part: BasePart in parts do
 		local colour: Color3 = part.Color
-		surfaces[i] = {
-			red = colour.R ^ 2.2,
-			green = colour.G ^ 2.2,
-			blue = colour.B ^ 2.2,
-			glows = part.Material == Enum.Material.Neon,
-		}
+		local at: number = (i - 1) * SURFACE_BYTES
+		buffer.writef32(surfaces, at, colour.R ^ 2.2)
+		buffer.writef32(surfaces, at + 4, colour.G ^ 2.2)
+		buffer.writef32(surfaces, at + 8, colour.B ^ 2.2)
+		buffer.writef32(surfaces, at + 12, if part.Material == Enum.Material.Neon then 1 else 0)
 		addPart(chosen[i], part.CFrame, part.Size, corners, surfaceOf, i, start)
 		start += chosen[i].faceCount
 		rest()
@@ -3010,8 +3151,8 @@ function SceneGeometry.triangles(parts: { BasePart }, rest: () -> ()): Geometry
 	}
 end
 
-function SceneGeometry.collect(map: Instance, minSize: number, rest: () -> ()): Geometry
-	return SceneGeometry.triangles(SceneGeometry.parts(map, minSize), rest)
+function SceneGeometry.collect(map: Instance, minSize: number, rest: RayTracer.Rest): Geometry
+	return SceneGeometry.triangles(SceneGeometry.parts(map, minSize, rest), rest)
 end
 
 return SceneGeometry
@@ -3056,8 +3197,35 @@ return function(actor: Actor, results: BindableEvent): ()
 	local cells: BounceTracing.Grid? = nil
 	local light: { number } = {} -- at each probe: red, green, blue, red, ...
 
-	actor:BindToMessage("World", function(sent: BounceTracing.World, positions: { Vector3 }): ()
-		world = sent
+	-- The map arrives in pieces, as a big one would hold up a frame
+	local arriving: { [string]: buffer } = {}
+	actor:BindToMessage("Reserve", function(name: string, bytes: number): ()
+		arriving[name] = buffer.create(bytes)
+	end)
+
+	actor:BindToMessage("Piece", function(name: string, at: number, piece: buffer): ()
+		buffer.copy(arriving[name], at, piece)
+	end)
+
+	actor:BindToMessage("World", function(
+		triangleCount: number,
+		nodeCount: number,
+		moving: BounceTracing.Solid?,
+		positions: { Vector3 }
+	): ()
+		world = {
+			scene = {
+				nodes = arriving.nodes,
+				triangles = arriving.triangles,
+				order = arriving.order,
+				triangleCount = triangleCount,
+				nodeCount = nodeCount,
+			},
+			surfaceOf = arriving.surfaceOf,
+			surfaces = arriving.surfaces,
+			moving = moving,
+		}
+		table.clear(arriving)
 		places = positions
 		light = table.create(#positions * 3, 0)
 	end)

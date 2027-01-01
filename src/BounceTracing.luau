@@ -9,8 +9,8 @@ local SceneGeometry = require(script.Parent.SceneGeometry)
 
 export type Solid = {
 	scene: RayTracer.Scene,
-	surfaceOf: buffer, -- input triangle -> index in surfaces (u16)
-	surfaces: { SceneGeometry.Surface },
+	surfaceOf: buffer, -- input triangle -> its surface, counted from 1 (u16)
+	surfaces: buffer, -- see SceneGeometry
 }
 
 export type World = Solid & {
@@ -172,8 +172,11 @@ function BounceTracing.look(world: World, x: number, y: number, z: number, check
 				nx, ny, nz = -nx, -ny, -nz
 			end
 			local source: number = RayTracer.sourceTriangle(hit.scene, triangle)
-			local surface: SceneGeometry.Surface = hit.surfaces[buffer.readu16(hit.surfaceOf, source * 2)]
-			local glow: number = if surface.glows then 1 else 0
+			local surface: number = (buffer.readu16(hit.surfaceOf, source * 2) - 1) * SceneGeometry.SURFACE_BYTES
+			local red: number = buffer.readf32(hit.surfaces, surface)
+			local green: number = buffer.readf32(hit.surfaces, surface + 4)
+			local blue: number = buffer.readf32(hit.surfaces, surface + 8)
+			local glow: number = buffer.readf32(hit.surfaces, surface + 12)
 			local at: number = count * SAMPLE_BYTES
 			buffer.writef32(samples, at, x + dx * distance + nx * SURFACE_GAP)
 			buffer.writef32(samples, at + 4, y + dy * distance + ny * SURFACE_GAP)
@@ -181,12 +184,12 @@ function BounceTracing.look(world: World, x: number, y: number, z: number, check
 			buffer.writef32(samples, at + 12, nx)
 			buffer.writef32(samples, at + 16, ny)
 			buffer.writef32(samples, at + 20, nz)
-			buffer.writef32(samples, at + 24, surface.red)
-			buffer.writef32(samples, at + 28, surface.green)
-			buffer.writef32(samples, at + 32, surface.blue)
-			buffer.writef32(samples, at + 36, surface.red * glow)
-			buffer.writef32(samples, at + 40, surface.green * glow)
-			buffer.writef32(samples, at + 44, surface.blue * glow)
+			buffer.writef32(samples, at + 24, red)
+			buffer.writef32(samples, at + 28, green)
+			buffer.writef32(samples, at + 32, blue)
+			buffer.writef32(samples, at + 36, red * glow)
+			buffer.writef32(samples, at + 40, green * glow)
+			buffer.writef32(samples, at + 44, blue * glow)
 			count += 1
 		end
 	end

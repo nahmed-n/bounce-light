@@ -234,9 +234,14 @@ local package = ServerScriptService.BounceLight
 local RayTracer = require(package.RayTracer)
 local SceneGeometry = require(package.SceneGeometry)
 
--- Read the map once. rest() lets a frame through while a big map loads.
-local function rest()
-	task.wait()
+-- Read the map once. rest() lets a frame through every 8 ms while a big map loads.
+-- When a step can't be split, it's told how many seconds that will take.
+local started = os.clock()
+local function rest(nextStep)
+	if os.clock() - started + (nextStep or 0) > 0.008 then
+		task.wait()
+		started = os.clock()
+	end
 end
 local geometry = SceneGeometry.collect(workspace.Map, 1, rest)
 local scene = RayTracer.build(geometry.corners, geometry.triangleCount, rest)
@@ -254,7 +259,7 @@ end
 
 | Function | What it gives you |
 |---|---|
-| `SceneGeometry.collect(map, minPartSize, rest)` | The map's triangles, and each surface's colour |
+| `SceneGeometry.collect(map, minPartSize, rest)` | The map's triangles, and each surface's colour (`surfaces` is a buffer: red, green, blue and glow, 16 bytes each) |
 | `RayTracer.build(corners, triangleCount, rest)` | A scene that's ready to trace |
 | `RayTracer.trace(scene, x, y, z, dx, dy, dz, maxDistance, anyHit)` | The distance and triangle hit, or `math.huge` and `-1` for a miss |
 | `RayTracer.normal(scene, triangle)` | Which way that triangle faces |
