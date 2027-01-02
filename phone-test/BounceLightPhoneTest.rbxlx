@@ -2875,39 +2875,45 @@ local function isVisible(part: BasePart): boolean
 	return not part:IsA("Terrain") and part.Transparency < 0.9
 end
 
--- Anchored, visible parts that aren't tagged BounceLightIgnore or BounceLightMoving
+-- Anchored, visible parts that aren't tagged BounceLightIgnore or BounceLightMoving.
+-- They are listed in one go and then looked at a few at a time. Walking the map with
+-- rests in between would miss parts that a script moves to another folder meanwhile,
+-- or find them twice.
 function SceneGeometry.parts(map: Instance, minSize: number, mayRest: RayTracer.Rest?): { BasePart }
 	local rest: RayTracer.Rest = mayRest or noRest
+	local listed: { Instance } = map:QueryDescendants("BasePart")
 	local skipped: { [Instance]: boolean } = {}
 	for _, tag: string in { IGNORE_TAG, MOVING_TAG } do
 		for _, item: Instance in CollectionService:GetTagged(tag) do
 			skipped[item] = true
 		end
 	end
+	rest()
+	-- Still in the map, and neither skipped nor inside something that is
+	local function counts(item: Instance): boolean
+		local at: Instance? = item
+		while at and at ~= map do
+			if skipped[at] then
+				return false
+			end
+			at = at.Parent
+		end
+		return at ~= nil
+	end
 	local parts: { BasePart } = {}
-	local visited: number = 0
-	local function visit(item: Instance): ()
-		visited += 1
-		if visited % STRETCH == 0 then
-			rest()
-		end
-		if skipped[item] then
-			return -- and everything inside it
-		end
+	for i, item: Instance in listed do
 		if
 			item:IsA("BasePart")
 			and item.Anchored
 			and isVisible(item)
 			and math.max(item.Size.X, item.Size.Y, item.Size.Z) >= minSize
+			and counts(item)
 		then
 			table.insert(parts, item)
 		end
-		for _, child: Instance in item:GetChildren() do
-			visit(child)
+		if i % STRETCH == 0 then
+			rest()
 		end
-	end
-	for _, child: Instance in map:GetChildren() do
-		visit(child)
 	end
 	return parts
 end
