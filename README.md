@@ -80,6 +80,14 @@ Leaves, candles and other thin meshes can glow when the sun is behind them, and 
 
 It is separate from the bounced light, so use either or both. You need to tag and bake each mesh, and turn on one Roblox setting. The [translucency guide](docs/TRANSLUCENCY.md) has the steps, costs and limits.
 
+## Also included: soft reflections
+
+Flat floors, puddles and walls can reflect neon, buildings and bounced light, softly, as a wet street does.
+
+![Neon reflected in a street at night](docs/reflections-night.jpg)
+
+Tag a part, turn on one Roblox setting and call `BounceLight.startReflections()`. It is an early version that hasn't been tried on phones. The [reflections guide](docs/REFLECTIONS.md) has the steps, costs and limits.
+
 ## When not to use it
 
 - **To get more FPS.** It improves how a game looks and costs a little speed.

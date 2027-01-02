@@ -21,17 +21,18 @@ local script = { Bvh = "./Bvh", RayTracer = "./RayTracer", SceneGeometry = "./Sc
     BounceTracing = "./BounceTracing", Generated = { Bvh = "./Bvh" }, Intersect = "./Intersect" }
 script.Parent = script
 local game = { GetService = function()
-    return { Base64Encode = function(_, bytes) return bytes end }
+    return { Base64Encode = function(_, bytes) return bytes end,
+        FindFirstChild = function(self, name) return if name == "Generated" then self else "./" .. name end }
 end }
 local Color3 = { fromRGB = function(r, g, b) return { R = r/255, G = g/255, B = b/255 } end }
 """
 
 
 def stage(folder):
-    for name in ("Bvh", "Intersect"):
+    for name in ("Bvh", "Intersect", "Reflect"):
         generated = ENGINE / "generated" / f"{name}.luau"
-        if name == "Bvh" and generated.read_bytes() != (ROOT / "src/Bvh.luau").read_bytes():
-            raise SystemExit("src/Bvh.luau differs from engine/generated/Bvh.luau")
+        if name != "Intersect" and generated.read_bytes() != (ROOT / f"src/{name}.luau").read_bytes():
+            raise SystemExit(f"src/{name}.luau differs from engine/generated/{name}.luau")
         shutil.copy(generated, folder)
     for name in ("RayTracer", "SceneGeometry", "BounceTracing", "init"):
         source = (ROOT / f"src/{name}.luau").read_text(encoding="utf8")
@@ -47,10 +48,15 @@ def stage(folder):
     shutil.copy(TESTS / "lighting_health.luau", folder)
 
 
-def compare(folder, program, module, cases):
+def build(folder, program):
     exe = folder / program
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-ffp-contract=off",
                     "-fno-strict-aliasing", TESTS / f"{program}.cpp", "-o", exe], check=True)
+    return exe
+
+
+def compare(folder, program, module, cases):
+    exe = build(folder, program)
     test = (ENGINE / f"studio-tests/{module}.luau").read_text(encoding="utf8")
     (folder / "fixture.luau").write_text(PRELUDE + test, encoding="utf8")
     (folder / "run.luau").write_text('print(require("./fixture")(...))\n', encoding="utf8")
@@ -69,6 +75,23 @@ def compare(folder, program, module, cases):
         subprocess.run([exe, *args, log], check=True, timeout=120)
 
 
+def compare_reflections(folder):
+    """Here the C++ goes first: it writes pictures and answers for the Luau to match."""
+    cases = folder / "cases.bin"
+    subprocess.run([build(folder, "compare_reflect"), cases], check=True, timeout=120)
+    # The CLI can't read files, so the cases go in as a string
+    text = "".join(f"\\{byte:03d}" for byte in cases.read_bytes())
+    (folder / "cases.luau").write_text(f'return "{text}"\n', encoding="utf8")
+    test = (ENGINE / "studio-tests/ReflectTest.luau").read_text(encoding="utf8")
+    (folder / "fixture.luau").write_text(PRELUDE + test, encoding="utf8")
+    (folder / "run.luau").write_text(
+        'print(require("./fixture")(buffer.fromstring(require("./cases"))))\n', encoding="utf8")
+    result = subprocess.check_output(["luau", "run.luau"], cwd=folder, timeout=120).decode("utf8")
+    print(result, flush=True)
+    if result.split()[-1:] != ["PASS"]:
+        raise SystemExit("The Luau reflection kernels don't match the C++")
+
+
 def main():
     files = [path for d in ("src", "bench", "engine", "phone-test") for path in (ROOT / d).rglob("*.luau")]
     subprocess.run(["luau-compile", "--null", *files], check=True)
@@ -79,6 +102,7 @@ def main():
         compare(folder, "compare", "KernelTest", ("sphere", "box", "triangle"))
         compare(folder, "compare_bvh", "BvhTest", ("",))
         compare(folder, "compare_thickness", "ThicknessTest", ("",))
+        compare_reflections(folder)
 
 
 if __name__ == "__main__":

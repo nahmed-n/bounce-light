@@ -6,7 +6,7 @@ The tracer is written in a small, restricted C++ dialect and converted to Luau b
 
 | Folder | What's in it |
 |---|---|
-| `kernels/` | The C++: `bvh.h` is the tracer, `dialect.h` lists what kernels may use |
+| `kernels/` | The C++: `bvh.h` is the tracer, `reflect.h` is the picture side of reflections, `dialect.h` lists what kernels may use |
 | `compiler/` | `kernelc.py` and its tests |
 | `generated/` | The Luau it writes |
 | `studio-tests/` | Modules that run the tests in Studio |
@@ -28,6 +28,7 @@ Then copy `generated/Bvh.luau` over `src/Bvh.luau`. Edit the C++, never the gene
 - `if`, `while`, `for`, `break`, `continue`, `return`, and calls to functions defined above.
 - `View<T>` for arrays the caller owns, and small fixed-size local arrays. A local array is one shared buffer, so kernels must never yield.
 - `divideDown(a, b)` for whole-number division, because C++ and Luau round differently.
+- `roundDown(a)` and `asFloat(i)` to go between `float` and `int`.
 
 Anything else stops with the file, line and reason. Maths is never reordered.
 
@@ -68,5 +69,9 @@ Last tracer result: the same triangle on all 100,000 rays, at most 0.00003 studs
 | Time | About 20 us per ray in Studio, 1.9 us in C++, on 12,288 triangles |
 
 The last check but one means meshes must be tested for holes before they are used.
+
+### Reflections
+
+`reproject` moves an old reflection to where the camera is now, and `paint` turns it into pixels. `out\compare_reflect.exe <file>` writes 8 cases with the answers the C++ gives. `ReflectTest` takes that file as a buffer and checks the Luau against them: at most 0.00004 apart, and the same bytes in every pixel. `tests/check_health.py` runs both on every pull request. It fails if they are more than 0.0001 apart, or if more than 1 byte in 1,000 differs or any by more than 1.
 
 `KernelTest` and `out\compare.exe` do the same for the three small kernels in `intersect.h`.
