@@ -34,6 +34,7 @@ and the Luau CLI tools on PATH, run the relevant commands.
 python3 engine/compiler/test_kernelc.py
 python3 engine/compiler/kernelc.py engine/kernels/bvh.h | diff -u engine/generated/Bvh.luau -
 python3 engine/compiler/kernelc.py engine/kernels/intersect.h | diff -u engine/generated/Intersect.luau -
+python3 engine/compiler/kernelc.py engine/kernels/reflect.h | diff -u engine/generated/Reflect.luau -
 python3 engine/tests/check_health.py
 python3 bench/summarise.py --selftest
 python3 engine/tests/check_downloads.py

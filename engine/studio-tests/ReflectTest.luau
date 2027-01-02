@@ -1,12 +1,18 @@
 --!strict
 -- Checks the Luau reflection kernels against the C++. Give it the file that
--- compare_reflect.exe writes, as a buffer. Returns one line per case.
+-- compare_reflect writes, as a buffer. Returns one line per case, and then PASS or FAIL.
 local ServerStorage = game:GetService("ServerStorage")
+
+local MOST_APART: number = 0.0001 -- of what the C++ gives, or of 1 if that is less
+-- C++ works in 32 bits and Luau in 64, so a colour right between two bytes may go either way
+local MOST_LEVELS: number = 1
+local MOST_WRONG: number = 0.001 -- share of bytes
 
 return function(cases: buffer): string
 	local Reflect = require(ServerStorage:FindFirstChild("Generated", true):FindFirstChild("Reflect") :: ModuleScript) :: any
 	local at: number = 4
 	local lines: { string } = {}
+	local fine: boolean = true
 	for case = 1, buffer.readi32(cases, 0) do
 		local width: number, height: number = buffer.readi32(cases, at), buffer.readi32(cases, at + 4)
 		at += 8
@@ -41,12 +47,28 @@ return function(cases: buffer): string
 		buffer.copy(after, 0, cases, at, size * 20) -- so that a mistake above doesn't count twice
 		at += size * 20
 		Reflect.paint(after, pixels, width, height, 0, height, eye, numbers[11], numbers[12])
-		local wrong: number = 0
+		local wrong: number, levels: number = 0, 0
 		for i = 0, size * 4 - 1 do
-			wrong += if buffer.readu8(pixels, i) ~= buffer.readu8(cases, at + i) then 1 else 0
+			local gap: number = math.abs(buffer.readu8(pixels, i) - buffer.readu8(cases, at + i))
+			wrong += if gap > 0 then 1 else 0
+			levels = math.max(levels, gap)
 		end
 		at += size * 4
-		table.insert(lines, string.format("case %d, %d x %d: at most %.1e apart, %d wrong bytes", case, width, height, apart, wrong))
+		-- "not" and "<=" this way round, so that a broken number fails
+		fine = fine and not not (apart <= MOST_APART) and levels <= MOST_LEVELS and wrong <= size * 4 * MOST_WRONG
+		table.insert(
+			lines,
+			string.format(
+				"case %d, %d x %d: at most %.1e apart, %d wrong bytes, by %d at most",
+				case,
+				width,
+				height,
+				apart,
+				wrong,
+				levels
+			)
+		)
 	end
+	table.insert(lines, if fine and #lines > 0 then "PASS" else "FAIL")
 	return table.concat(lines, "\n")
 end

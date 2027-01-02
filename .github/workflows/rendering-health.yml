@@ -25,6 +25,7 @@ jobs:
           python3 engine/compiler/test_kernelc.py
           python3 engine/compiler/kernelc.py engine/kernels/bvh.h | diff -u engine/generated/Bvh.luau -
           python3 engine/compiler/kernelc.py engine/kernels/intersect.h | diff -u engine/generated/Intersect.luau -
+          python3 engine/compiler/kernelc.py engine/kernels/reflect.h | diff -u engine/generated/Reflect.luau -
 
       - name: Check that the downloads match the source
         run: python3 engine/tests/check_downloads.py
@@ -39,7 +40,7 @@ jobs:
           chmod +x luau luau-compile
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
-      - name: Check geometry, probe lighting and C++ to Luau parity
+      - name: Check geometry, probe lighting, reflections and C++ to Luau parity
         run: python3 engine/tests/check_health.py
 
       - name: Test benchmark ordering and noise analysis

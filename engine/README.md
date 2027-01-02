@@ -72,6 +72,6 @@ The last check but one means meshes must be tested for holes before they are use
 
 ### Reflections
 
-`reproject` moves an old reflection to where the camera is now, and `paint` turns it into pixels. `out\compare_reflect.exe <file>` writes 8 cases with the answers the C++ gives. In Studio, `ReflectTest` takes that file as a buffer and checks the Luau against them: at most 0.00004 apart, and the same bytes in every pixel.
+`reproject` moves an old reflection to where the camera is now, and `paint` turns it into pixels. `out\compare_reflect.exe <file>` writes 8 cases with the answers the C++ gives. `ReflectTest` takes that file as a buffer and checks the Luau against them: at most 0.00004 apart, and the same bytes in every pixel. `tests/check_health.py` runs both on every pull request. It fails if they are more than 0.0001 apart, or if more than 1 byte in 1,000 differs or any by more than 1.
 
 `KernelTest` and `out\compare.exe` do the same for the three small kernels in `intersect.h`.

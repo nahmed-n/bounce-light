@@ -100,7 +100,10 @@ local function follow(from: Vector3, direction: Vector3, light: Light, bounce: B
 		end
 		local far: number = (hit.Position - from).Magnitude
 		local colour: Vector3 = linear(
-			if thing:IsA("Terrain") then Workspace.Terrain:GetMaterialColor(hit.Material) else thing.Color
+			if not thing:IsA("Terrain")
+				then thing.Color
+				elseif hit.Material == Enum.Material.Water then Workspace.Terrain.WaterColor -- GetMaterialColor fails for water
+				else Workspace.Terrain:GetMaterialColor(hit.Material)
 		)
 		if hit.Material == Enum.Material.Neon then
 			return colour * light.glow, far

@@ -1,8 +1,8 @@
 --!strict
 --!optimize 2
 -- Runs on each player's device. Draws soft reflections on a flat surface tagged
--- BounceLightMirror, the one that fills most of the view, lit by the sun, the sky, neon and the package's own
--- bounced light. A few threads trace what they can each frame and keep the rest from
+-- BounceLightMirror, the one that fills most of the view, lit by the sun, the sky, neon
+-- and the package's own bounced light. A few threads trace what they can each frame and keep the rest from
 -- earlier frames.
 -- Attributes you can set on a tagged part:
 --   MirrorFace: "Top" (the default), "Front", "Back", "Left" or "Right"
@@ -29,6 +29,7 @@ local BUDGET: number = 0.0025 -- seconds each thread may trace for in a frame
 local LEAST_BUDGET: number = 0.0005
 local SLOW_FRAME: number = 1 / 50 -- trace less when frames take longer than this
 local MAX_DISTANCE: number = 150 -- studs; further mirrors aren't drawn
+local EARLY: number = 0.06 -- radians past the edge of the view that count as in it, for when it turns
 local CHOOSE_TIME: number = 0.25 -- seconds between choosing which mirror to draw
 local SPOTS: number = 5 -- points along each side of a mirror, to see how much of it is in view
 local STAY: number = 1.5 -- how much more of the view another mirror must fill to take over
@@ -64,10 +65,12 @@ local AXES: { [Enum.NormalId]: { Vector3 } } = {
 }
 
 local player: Player = Players.LocalPlayer :: Player
+local playerGui: Instance = player:WaitForChild("PlayerGui")
 local stats: Configuration = Instance.new("Configuration") -- for the performance test
 stats.Name = "ReflectionStats"
 
 local mirror: Mirror? = nil
+local isNeeded: boolean = false -- whether any of the mirror is in view, and near enough to draw
 local actors: { Actor } = {}
 local turn: number = 0
 local waiting: number = 0 -- threads still working on this picture
@@ -138,7 +141,7 @@ local function open(part: BasePart, face: Enum.NormalId): ()
 	label.Size = UDim2.fromScale(1, 1)
 	label.ImageContent = Content.fromObject(image)
 	label.Parent = gui
-	gui.Parent = player:WaitForChild("PlayerGui")
+	gui.Parent = playerGui
 	mirror = {
 		part = part,
 		gui = gui,
@@ -156,6 +159,50 @@ local function open(part: BasePart, face: Enum.NormalId): ()
 	for _, actor: Actor in actors do
 		actor:SendMessage("Ignore", { part })
 	end
+end
+
+-- Whether any part of a mirror is in view, and near enough to draw. Cuts its outline
+-- down to what is inside each edge of the view, and sees if anything is left.
+local function isInView(part: BasePart, camera: Camera): boolean
+	local face: Enum.NormalId = faceOf(part)
+	local out: Vector3, half: Vector3 = Vector3.fromNormalId(face), part.Size / 2
+	local eye: Vector3 = part.CFrame:PointToObjectSpace(camera.CFrame.Position)
+	if eye:Dot(out) <= half:Dot(out:Abs()) or (eye - eye:Max(-half):Min(half)).Magnitude > MAX_DISTANCE then
+		return false
+	end
+	local middle: CFrame = camera.CFrame:ToObjectSpace(part.CFrame * CFrame.new(out * half))
+	local right: Vector3, down: Vector3 =
+		middle:VectorToWorldSpace(AXES[face][1] * half), middle:VectorToWorldSpace(AXES[face][2] * half)
+	local at: Vector3 = middle.Position
+	local outline: { Vector3 } = { at - right - down, at + right - down, at + right + down, at - right + down }
+	local tall: number = math.rad(camera.FieldOfView) / 2
+	local wide: number = math.atan(math.tan(tall) * camera.ViewportSize.X / math.max(camera.ViewportSize.Y, 1))
+	tall, wide = math.min(tall + EARLY, math.pi / 2), math.min(wide + EARLY, math.pi / 2)
+	for _, inward: Vector3 in
+		{
+			Vector3.new(math.cos(wide), 0, -math.sin(wide)),
+			Vector3.new(-math.cos(wide), 0, -math.sin(wide)),
+			Vector3.new(0, math.cos(tall), -math.sin(tall)),
+			Vector3.new(0, -math.cos(tall), -math.sin(tall)),
+		}
+	do
+		local kept: { Vector3 } = {}
+		for i, corner: Vector3 in outline do
+			local before: Vector3 = outline[if i == 1 then #outline else i - 1]
+			local inside: number, insideBefore: number = corner:Dot(inward), before:Dot(inward)
+			if (inside > 0) ~= (insideBefore > 0) then
+				table.insert(kept, before:Lerp(corner, insideBefore / (insideBefore - inside)))
+			end
+			if inside > 0 then
+				table.insert(kept, corner)
+			end
+		end
+		if #kept == 0 then
+			return false
+		end
+		outline = kept
+	end
+	return true
 end
 
 -- Roughly how much of the view a mirror fills. 0 if it is out of sight, or faces away.
@@ -193,6 +240,9 @@ local function choose(camera: Camera): ()
 		for _, part: Instance in CollectionService:GetTagged(TAG) do
 			if part:IsA("BasePart") and part:IsDescendantOf(Workspace) then
 				local size: number = sizeInView(part, camera)
+				if size == 0 and isInView(part, camera) then
+					size = 1e-9 -- a little of it shows, between the points that were checked
+				end
 				if current and current.part == part then
 					size *= STAY -- or two alike would keep swapping
 				end
@@ -202,6 +252,7 @@ local function choose(camera: Camera): ()
 			end
 		end
 	end
+	isNeeded = best ~= nil
 	if not best then
 		-- Keeps the last one ready while it is only out of view
 		if current and (isOff() or not current.part:IsDescendantOf(Workspace) or not current.part:HasTag(TAG)) then
@@ -356,7 +407,12 @@ local function send(current: Mirror, camera: Camera): ()
 	end
 end
 
+-- Waits for its threads, and may be stopped while it does
 local function start(): ()
+	local worker: Instance = folder:WaitForChild("ReflectionWorker")
+	if not running then
+		return
+	end
 	for i = 1, THREADS do
 		local actor: Actor = Instance.new("Actor")
 		actor.Name = "ReflectionThread" .. i
@@ -378,16 +434,19 @@ local function start(): ()
 				finish(current)
 			end
 		end)
-		local code: Script = folder:WaitForChild("ReflectionWorker"):Clone() :: Script
+		local code: Script = worker:Clone() :: Script
 		code.Enabled = true
 		code.Parent = actor
 		actor.Parent = folder
 		actors[i] = actor
 	end
 	for _, actor: Actor in actors do
-		while not actor:GetAttribute("Ready") do
+		while running and not actor:GetAttribute("Ready") do
 			task.wait()
 		end
+	end
+	if not running then
+		return
 	end
 	stats.Parent = folder
 	task.spawn(gatherBounce)
@@ -405,15 +464,20 @@ local function start(): ()
 				choose(camera)
 			end
 			local current: Mirror? = mirror
-			if current and (waiting == 0 or os.clock() - sentAt > PATIENCE) then
+			if not current then
+				return
+			end
+			-- No work while nobody can see it, but carry on as soon as it comes back into view
+			isNeeded = isNeeded or isInView(current.part, camera)
+			current.gui.Enabled = isNeeded
+			if isNeeded and (waiting == 0 or os.clock() - sentAt > PATIENCE) then
 				send(current, camera)
 			end
 		end)
 	)
 end
 
--- A destroyed script couldn't tidy up after itself, so the server says so first
-folder:GetAttributeChangedSignal(STOP_NAME):Connect(function(): ()
+local function stop(): ()
 	running = false
 	for _, connection: RBXScriptConnection in connections do
 		connection:Disconnect()
@@ -422,6 +486,13 @@ folder:GetAttributeChangedSignal(STOP_NAME):Connect(function(): ()
 	for _, actor: Actor in actors do
 		actor:Destroy()
 	end
-end)
+end
 
-start()
+-- A destroyed script couldn't tidy up after itself, so the server says so first. It may
+-- already have, for a player who has only just joined.
+folder:GetAttributeChangedSignal(STOP_NAME):Connect(stop)
+if folder:GetAttribute(STOP_NAME) then
+	stop()
+else
+	start()
+end

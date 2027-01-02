@@ -1,7 +1,7 @@
 // Writes cases for studio-tests/ReflectTest.luau: pictures, cameras and what the
 // C++ kernels make of them.  compare_reflect.exe <file>
 // Also checks the idea behind reproject: moving the camera over a mirror that shows
-// flat walls must give nearly the picture traced from the new place.
+// flat walls must give nearly the picture traced from the new place. Exits with 1 if not.
 #include "../kernels/reflect.h"
 #include <cstdio>
 #include <random>
@@ -55,6 +55,7 @@ int main(int count, char** words) {
 
     // Moving past the mirror, with no new rays after the first picture
     const int width = 96, height = 96;
+    bool fine = true;
     for (int steps : {1, 20}) for (float distance : {2.0f, 6.0f, 20.0f}) {
         float pace = distance / steps;
         vec3 eye{30, -25, 18};
@@ -81,5 +82,9 @@ int main(int count, char** words) {
             }
         printf("moved %4.0f texels in %2d steps: error %.3f, without following the camera %.3f, %.0f%% kept\n", distance, steps, kept / known,
                still / known, 100.0 * known / (width * height));
+        // The worst of these is 0.71, so a real change in the maths shows
+        fine = fine && known > width * height / 2 && kept <= still * 0.75;
     }
+    printf(fine ? "PASS\n" : "FAIL\n");
+    return fine ? 0 : 1;
 }

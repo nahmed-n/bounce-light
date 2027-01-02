@@ -13,13 +13,14 @@ Wet streets, polished floors and dull metal reflect a soft picture of what is ar
 | Your surface | Works? |
 |---|---|
 | The flat side of a block `Part`: a floor, puddle, wall or window | Yes |
-| Moves or turns | Yes, but this is untested |
+| Slides along | Yes |
+| Turns or swings, like a door | Poorly. The picture lags behind while it turns |
 | Up to about 40 studs across | Yes. Larger ones work, but look blurrier |
 | Curved, or a mesh that isn't flat | No |
 | A ceiling | No |
 | A sharp mirror | No, this is made for soft ones |
 
-Each player sees reflections on **one surface at a time**: the one that fills most of their view.
+Each player sees reflections on **one surface at a time**: the one that fills most of their view, up to 150 studs away. Nothing is drawn, or worked out, while it is out of view.
 
 ## Setting it up
 
@@ -62,6 +63,8 @@ On a laptop with an Intel Core Ultra 7 165H, on the 901-block test street:
 
 Graphics time didn't change measurably. The work is on the processor, on four threads, and they trace less when frames take longer than 20 ms. **Phones haven't been measured.**
 
+> **Not for slow devices yet.** At about 27 frames a second, the threads cut back so far that the picture hardly refreshed at all. Switch it off for players whose game runs below about 50.
+
 ## How accurate is it?
 
 Compared with a settled picture from the same place:
@@ -73,13 +76,15 @@ Compared with a settled picture from the same place:
 | Moving at 60 studs a second | 21% |
 | The same, without following the camera | 41% |
 
+In a later test that also turned the surface, a moving one was off by 11% sliding at 8 studs a second, and by 28% swinging at 90 degrees a second. Standing still was 7 to 8% in that test.
+
 When a bright object disappeared, 90% of its reflection had gone after 22 frames.
 
 Reflected walls are a little greyer than the real ones in daylight, because Roblox doesn't say how it adds up its light.
 
 ## What it doesn't show
 
-- Textures and decals: every part has its plain colour. Meshes have the shape they use for collisions.
+- Textures and decals: every part has its plain colour. Meshes have the shape they use for collisions. Terrain water has its plain colour too, and you can't see into it.
 - Clouds, stars and your own skybox. The sky is a plain blend of colours.
 - Anything with `CanQuery` off.
 - Particles, beams, and other lights you've placed.
