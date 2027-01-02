@@ -42,7 +42,9 @@ return function(cases: buffer): string
 		local apart: number = 0
 		for i = 0, size * 5 - 1 do
 			local want: number = buffer.readf32(cases, at + i * 4)
-			apart = math.max(apart, math.abs(buffer.readf32(after, i * 4) - want) / math.max(math.abs(want), 1))
+			local gap: number = math.abs(buffer.readf32(after, i * 4) - want) / math.max(math.abs(want), 1)
+			fine = fine and gap <= MOST_APART -- each one, as math.max would skip a broken number
+			apart = math.max(apart, gap)
 		end
 		buffer.copy(after, 0, cases, at, size * 20) -- so that a mistake above doesn't count twice
 		at += size * 20
@@ -54,8 +56,7 @@ return function(cases: buffer): string
 			levels = math.max(levels, gap)
 		end
 		at += size * 4
-		-- "not" and "<=" this way round, so that a broken number fails
-		fine = fine and not not (apart <= MOST_APART) and levels <= MOST_LEVELS and wrong <= size * 4 * MOST_WRONG
+		fine = fine and levels <= MOST_LEVELS and wrong <= size * 4 * MOST_WRONG
 		table.insert(
 			lines,
 			string.format(

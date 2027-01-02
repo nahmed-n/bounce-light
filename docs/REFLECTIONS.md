@@ -53,7 +53,7 @@ game:GetService("Players").LocalPlayer:SetAttribute("ReflectionsOff", true)
 
 ## What it costs
 
-On a laptop with an Intel Core Ultra 7 165H, on the 901-block test street:
+On a laptop with an Intel Core Ultra 7 165H, in Studio 0.751, on the 901-block test street:
 
 | | Standing still | Walking | Moving at up to 100 studs a second |
 |---|---|---|---|
@@ -62,6 +62,8 @@ On a laptop with an Intel Core Ultra 7 165H, on the 901-block test street:
 | Whole picture traced again, times a second | 15 | 16 | 19 |
 
 Graphics time didn't change measurably. The work is on the processor, on four threads, and they trace less when frames take longer than 20 ms. **Phones haven't been measured.**
+
+Memory stayed level over four minutes. That run also repainted another small image every frame, as the [glow through thin objects](TRANSLUCENCY.md) can. Both kept updating, and the slowest thread took 4.2 ms in 19 of 20 frames. It hasn't been tried with the glow itself.
 
 > **Not for slow devices yet.** At about 27 frames a second, the threads cut back so far that the picture hardly refreshed at all. Switch it off for players whose game runs below about 50.
 

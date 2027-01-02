@@ -296,7 +296,7 @@ local function gatherBounce(): ()
 	while running do
 		task.wait(BOUNCE_TIME)
 		local current: Mirror? = mirror
-		if not current then
+		if not current or not isNeeded then
 			continue
 		end
 		local middle: Vector3 = current.part.Position
